@@ -1,0 +1,9 @@
+project_name: DLT GCP Demo
+project_description: A demo project deploying Data Load Tool (DLT) on GCP .
+gcp_project: luna-minor
+gcp_region: us-west1
+gcp_service_account: dlt-demo@luna-minor.iam.gserviceaccount.com
+author_name: Jason Lopez
+author_email: jasonlopez01@gmail.com
+interfaces: both
+deploy_targets: both
