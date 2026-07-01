@@ -23,8 +23,6 @@ Run `make help` to see all available commands:
   lint            Lint and format with ruff
   test            Run tests
   start-api       Start the FastAPI server locally (APP_CONFIG=local.env)
-  run-pipeline    Run a dlt pipeline script (PIPELINE=<name> [APP_CONFIG=<file>])
-  show-pipeline   Launch the dlt dashboard for a pipeline (PIPELINE=<name>)
   execute-job     Execute an existing Cloud Run Job (DEPLOY_CONFIG=<file> [ARGS="<cli args>"])
   deploy_gcr      Deploy to Cloud Run service (DEPLOY_CONFIG=<file>)
   deploy_gcrj     Deploy to Cloud Run Job (DEPLOY_CONFIG=<file>)
@@ -33,14 +31,33 @@ Run `make help` to see all available commands:
 
 ## 🦆 Pipelines
 
-dlt pipeline scripts live in `src/dlt_gcp_demo/dlt/`. Local pipeline state and the duckdb file land in `local_pipelines/` (configured via `APP_CONFIG.LOCAL_PIPELINES_DIR`).
+dlt pipelines live in `src/dlt_gcp_demo/dlt/`. Each module declares a `PipelineSpec` (its `PIPELINE`); `registry.py` collects them and `run_pipeline` runs one by name. The CLI exposes this — running a pipeline goes through the registry, not a script file. Local pipeline state and the duckdb file land in `local_pipelines/` (configured via `APP_CONFIG.LOCAL_PIPELINES_DIR`).
 
 ```bash
-make run-pipeline PIPELINE=rest_api_pokemon          # extract + load
-make show-pipeline PIPELINE=rest_api_pokemon         # open the dlt dashboard
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo list-pipelines              # list registered pipelines
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo run pokemon                 # extract + load
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo run pokemon --row-limit 5   # capped dev/smoke run
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo show pokemon                # open the dlt dashboard
 ```
 
-**Naming convention:** the script filename must match the `pipeline_name` passed to `dlt.pipeline(...)`. `make run-pipeline` resolves `PIPELINE` to `src/dlt_gcp_demo/dlt/<PIPELINE>.py`; `make show-pipeline` passes the same value to the dlt CLI, which reads pipeline state from `local_pipelines/<PIPELINE>/`. Keeping the two aligned lets a single `PIPELINE=` argument drive both targets.
+All CLI commands address a pipeline by its short registry name (e.g. `pokemon`); the dlt `pipeline_name` (e.g. `rest_api_pokemon`) is an internal detail of the spec that names the duckdb file and local state dir.
+
+**Adding a pipeline:** define a `PipelineSpec` in a new module under `src/dlt_gcp_demo/dlt/` and add it to `REGISTRY` in `registry.py`; the shared orchestration (destination, dataset, audit table, optional validation) is handled by `run_pipeline`.
+
+### Staging format & nested data (BigQuery)
+
+When a `BIGQUERY_STAGING_BUCKET` is set, dlt bulk-loads via GCS, and each pipeline picks a staged file format through `PipelineSpec.loader_file_format`:
+
+- **`parquet`** (default) — most efficient; best for flat/scalar or normalized schemas.
+- **`jsonl`** — needed for pipelines that keep nested data as JSON columns (via `max_table_nesting=0`), because BigQuery can't load a `json`-typed column from parquet. Yields native BigQuery `JSON` columns (e.g. the `pokemon` pipeline).
+
+How much to normalize is a per-pipeline data-modeling choice. dlt has **no native BigQuery `RECORD`/`STRUCT`/`REPEATED` type** — nested data lands one of these ways:
+
+- **Child tables** — parquet, fully normalized (dlt default, `max_table_nesting` > 0).
+- **`JSON` column** — jsonl staging; keeps nested payloads as native BigQuery `JSON` (queryable with `JSON_VALUE`/`JSON_QUERY`). This is what the `pokemon` pipeline does.
+- **Native nested fields** (`RECORD`/`REPEATED`) — only for **Arrow-backed** sources via parquet + `autodetect_schema`; **not** available for Python-dict sources like our REST pipelines (they degrade to `STRING`).
+
+We use **jsonl → native `JSON`** for nested-heavy pipelines. First-class native nesting for dict sources is a dlt roadmap item, not yet supported — see the [BigQuery destination docs](https://dlthub.com/docs/dlt-ecosystem/destinations/bigquery) and dlt issues [#1592](https://github.com/dlt-hub/dlt/issues/1592) / [#4042](https://github.com/dlt-hub/dlt/issues/4042).
 
 ## 🔌 Interfaces
 
@@ -64,12 +81,16 @@ dlt-gcp-demo/
 │   ├── __init__.py
 │   ├── main_api.py          # FastAPI entrypoint
 │   ├── api/
-│   │   └── router.py
+│   │   └── pipelines.py     # list/run pipeline endpoints
 │   ├── main_cli.py          # Typer CLI entrypoint
 │   ├── cli/
-│   │   └── commands.py
-│   ├── app/                 # Core business logic
-│   │   └── models.py
+│   │   └── commands.py      # run / list-pipelines / show
+│   ├── dlt/                 # pipelines + shared runner
+│   │   ├── base.py          # PipelineSpec, PipelineRunResult, destination/staging
+│   │   ├── registry.py      # REGISTRY + run_pipeline
+│   │   └── rest_api_pokemon.py
+│   ├── app/                 # reserved for application models/logic
+│   ├── utils/               # GCP auth, caching helpers
 │   └── config/              # App and environment config
 │       ├── app_config.py
 │       ├── gcp_env.py

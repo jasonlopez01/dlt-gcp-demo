@@ -11,8 +11,6 @@ Use `make` for all core operations. Run `make help` to list everything available
 | `make lint` | Lint and autoformat (ruff) |
 | `make test` | Run tests |
 | `make start-api` | Start FastAPI locally on port 8080 |
-| `make run-pipeline PIPELINE=<name>` | Run a dlt pipeline script (`src/dlt_gcp_demo/dlt/<name>.py`) |
-| `make show-pipeline PIPELINE=<name>` | Launch the dlt dashboard for `<name>` |
 | `make deploy_gcr DEPLOY_CONFIG=<file>` | Deploy to Cloud Run |
 | `make deploy_gcrj DEPLOY_CONFIG=<file>` | Deploy as Cloud Run Job |
 | `make execute-job DEPLOY_CONFIG=<file> [ARGS="..."]` | Execute an existing Cloud Run Job |
@@ -24,6 +22,9 @@ Do not invoke `uv`, `ruff`, `pytest`, or `uvicorn` directly — use the make tar
 ```bash
 APP_CONFIG_FILE=local.env uv run dlt-gcp-demo <command>
 APP_CONFIG_FILE=local.env uv run dlt-gcp-demo --help
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo list-pipelines      # registered pipelines
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo run pokemon [--row-limit N | --full]
+APP_CONFIG_FILE=local.env uv run dlt-gcp-demo show pokemon        # dlt dashboard
 ```
 
 ## Configuration
@@ -48,7 +49,7 @@ APP_CONFIG_FILE=stage.env make start-api
 
 ## Key Rules
 
-**dlt pipeline naming.** Each pipeline script in `src/dlt_gcp_demo/dlt/` must use a filename that matches the `pipeline_name` argument passed to `dlt.pipeline(...)`. `make run-pipeline` and `make show-pipeline` both take a single `PIPELINE=<name>` argument — the script path and the dlt pipeline state directory are both derived from it, so the two names must agree.
+**dlt pipelines.** Each pipeline module in `src/dlt_gcp_demo/dlt/` declares a `PipelineSpec` (`PIPELINE`); they're collected in `registry.py` and run/inspected by their short name via the CLI (`dlt-gcp-demo run <name>`, `show <name>`), which owns the shared orchestration. Add a pipeline by defining a spec and registering it — no per-pipeline entrypoint needed. The dlt `pipeline_name` in the spec (e.g. `rest_api_pokemon`) is internal: it names the duckdb file + local state dir; CLI users only ever use the short name.
 
 **Keep documentation in sync.** When making changes that affect functionality or interfaces (API request/responses, CLI flags, MCP tools, Python version support, make targets, project layout), update `README.md` and `AGENTS.md` to match. The Prerequisites, Usage, and Development sections of `README.md` and the Commands table in `AGENTS.md` are the primary places to check.
 

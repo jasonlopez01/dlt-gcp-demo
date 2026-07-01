@@ -42,6 +42,15 @@ class AppConfigModel(BaseSettings):
     # Can add other project-specific runtime constants below
     LOCAL_PIPELINES_DIR: str = Field(description="Directory to store local pipelines.", default=os.path.normpath(os.path.join(CONFIG_ROOT_DIR, "..", "..", "..", "local_pipelines")))
 
+    # dlt pipeline destination
+    PIPELINE_DESTINATION: Annotated[str, StringConstraints(to_lower=True)] = Field(default="duckdb", description="dlt destination: 'duckdb' (local) or 'bigquery' (cloud).")
+    PIPELINE_ROW_LIMIT: int | None = Field(default=None, description="If set, cap each pipeline resource to N records (count validation is skipped). None = full load. Handy for dev loops and cheap smoke tests; leave unset in prod.")
+    # BigQuery settings — only used when PIPELINE_DESTINATION=bigquery
+    BIGQUERY_PROJECT: str | None = Field(default=None, description="GCP project for BigQuery. Falls back to the deployed project (GCP_ENV_DATA).")
+    BIGQUERY_LOCATION: str = Field(default="US", description="BigQuery dataset location.")
+    BIGQUERY_SERVICE_ACCOUNT: str | None = Field(default=None, description="Service account to impersonate for BigQuery from local/dev runs. Unused when deployed.")
+    BIGQUERY_STAGING_BUCKET: str | None = Field(default=None, description="gs:// URI for GCS load staging (bulk-load into BigQuery). None = no staging (streaming inserts).")
+
 
 # Load app config from a .env file in config/app_envs/, specified by filename via APP_CONFIG_FILE.
 if "APP_CONFIG_FILE" not in os.environ:

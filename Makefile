@@ -1,4 +1,4 @@
-.PHONY: setup install lint test start-api run-pipeline show-pipeline execute-job deploy_gcr deploy_gcrj help
+.PHONY: setup install lint test start-api execute-job deploy_gcr deploy_gcrj help
 
 # ── Help ──────────────────────────────────────────────────────────────────────
 
@@ -26,26 +26,6 @@ APP_CONFIG ?= local.env
 
 start-api: ## Start the FastAPI server locally (APP_CONFIG=local.env)
 	APP_CONFIG_FILE=$(APP_CONFIG) uv run uvicorn dlt_gcp_demo.main_api:app --reload --host 0.0.0.0 --port 8080
-
-
-# ── Pipelines ─────────────────────────────────────────────────────────────────
-
-# Usage:
-#   make run-pipeline PIPELINE=rest_api_pokemon
-#   make show-pipeline PIPELINE=rest_api_pokemon [APP_CONFIG=local.env]
-
-run-pipeline: ## Run a dlt pipeline script (PIPELINE=<name> [APP_CONFIG=<file>])
-ifndef PIPELINE
-	$(error PIPELINE is required. Usage: make run-pipeline PIPELINE=rest_api_pokemon)
-endif
-	APP_CONFIG_FILE=$(APP_CONFIG) uv run python src/dlt_gcp_demo/dlt/$(PIPELINE).py
-
-show-pipeline: ## Launch the dlt dashboard for a pipeline (PIPELINE=<name>)
-ifndef PIPELINE
-	$(error PIPELINE is required. Usage: make show-pipeline PIPELINE=rest_api_pokemon)
-endif
-	DESTINATION__DUCKDB__CREDENTIALS__DATABASE=$(CURDIR)/local_pipelines/$(PIPELINE).duckdb \
-	uv run dlt pipeline --pipelines-dir $(CURDIR)/local_pipelines $(PIPELINE) show
 
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
@@ -93,3 +73,9 @@ endif
 	bash ./scripts/deploy_cloud_run_job.sh $(DEPLOY_CONFIG)
 
 
+# ── Pipelines ─────────────────────────────────────────────────────────────────
+
+# Pipelines run through the CLI (registry-backed), addressed by their short name:
+#   APP_CONFIG_FILE=local.env uv run dlt-gcp-demo list-pipelines
+#   APP_CONFIG_FILE=local.env uv run dlt-gcp-demo run pokemon [--row-limit N | --full]
+#   APP_CONFIG_FILE=local.env uv run dlt-gcp-demo show pokemon   # dlt dashboard

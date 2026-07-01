@@ -494,6 +494,9 @@ bigquery = [
 duckdb = [
     { name = "duckdb" },
 ]
+gs = [
+    { name = "gcsfs" },
+]
 hub = [
     { name = "dlthub" },
     { name = "dlthub-client" },
@@ -504,7 +507,7 @@ name = "dlt-gcp-demo"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "dlt", extra = ["bigquery"] },
+    { name = "dlt", extra = ["bigquery", "gs"] },
     { name = "fastapi" },
     { name = "google-auth" },
     { name = "psutil" },
@@ -532,7 +535,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dlt", extras = ["bigquery"], specifier = ">=1.27.0" },
+    { name = "dlt", extras = ["bigquery", "gs"], specifier = ">=1.27.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "google-auth", specifier = ">=2.40.0" },
     { name = "psutil", specifier = ">=7.2.2" },

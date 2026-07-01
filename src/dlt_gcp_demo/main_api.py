@@ -6,7 +6,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, Response
 
-from dlt_gcp_demo.api.router import router
+from dlt_gcp_demo.api.pipelines import router as pipelines_router
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import configure_logging, get_logger
 
@@ -14,7 +14,7 @@ configure_logging(APP_CONFIG.LOG_LEVEL, APP_CONFIG.APP_ENV)
 logger = get_logger(__name__)
 
 app = FastAPI(title="DLT GCP Demo", description="A demo project deploying Data Load Tool (DLT) on GCP .")
-app.include_router(router)
+app.include_router(pipelines_router)
 
 logger.info("starting", service=APP_CONFIG.APP_NAME, env=APP_CONFIG.APP_ENV, log_level=APP_CONFIG.LOG_LEVEL)
 

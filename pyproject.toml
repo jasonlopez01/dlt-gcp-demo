@@ -24,7 +24,7 @@ dependencies = [
     "requests>=2.32.0",
     "rich>=14.3.3",
     "structlog>=25.0.0",
-    "dlt[bigquery]>=1.27.0",
+    "dlt[bigquery,gs]>=1.27.0",
     "pyarrow>=24.0.0",
     "psutil>=7.2.2",
 ]
