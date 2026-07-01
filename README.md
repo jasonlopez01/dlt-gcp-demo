@@ -44,6 +44,18 @@ All CLI commands address a pipeline by its short registry name (e.g. `pokemon`);
 
 **Adding a pipeline:** define a `PipelineSpec` in a new module under `src/dlt_gcp_demo/dlt/` and add it to `REGISTRY` in `registry.py`; the shared orchestration (destination, dataset, audit table, optional validation) is handled by `run_pipeline`.
 
+### Load strategies (demonstrated)
+
+The registered pipelines intentionally cover different data shapes and load strategies:
+
+| Pipeline | Data | Load strategy |
+|---|---|---|
+| `pokemon` | nested reference catalog | full replace (`refresh="drop_resources"`) |
+| `weather_forecast` | rolling 7-day forecast | **append** snapshots stamped with an `as_of` timestamp |
+| `weather_history` | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent) |
+
+**Incremental loading & late-arriving data.** `weather_history` resumes from a per-resource cursor (the newest date loaded, tracked in dlt resource state) and only fetches new days, using `write_disposition="merge"` so re-runs never duplicate. `PipelineSpec.lookback_days` re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (e.g. stock/financial APIs). Verified: with `lookback_days=1` a re-run re-loads the last 2 days, `lookback_days=3` re-loads the last 4, and the table stays idempotent (no duplicates) at any window size.
+
 ### Staging format & nested data (BigQuery)
 
 When a `BIGQUERY_STAGING_BUCKET` is set, dlt bulk-loads via GCS, and each pipeline picks a staged file format through `PipelineSpec.loader_file_format`:
