@@ -20,11 +20,14 @@ from dlt_gcp_demo.dlt.base import (
     resolve_staging,
 )
 from dlt_gcp_demo.dlt.rest_api_pokemon import pokemon_pipeline
+from dlt_gcp_demo.dlt.weather import weather_forecast_pipeline, weather_history_pipeline
 
 logger = get_logger(__name__)
 
 # Register new pipelines by importing above and adding to list below
-REGISTRY: dict[str, PipelineSpec] = {spec.name: spec for spec in [pokemon_pipeline]}
+REGISTRY: dict[str, PipelineSpec] = {
+    spec.name: spec for spec in [pokemon_pipeline, weather_forecast_pipeline, weather_history_pipeline]
+}
 
 
 class UnknownPipelineError(KeyError):
@@ -70,6 +73,10 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
     # jsonl for pipelines with json/nested columns (BigQuery can't load those from parquet).
     # Only applies when staging; None = dlt default otherwise.
     loader_file_format = spec.loader_file_format if staging else None
+    # The _load_info audit table always has json columns (the nested LoadInfo object), which
+    # BigQuery can't load from parquet — so it always stages as jsonl, regardless of the
+    # pipeline's data format.
+    audit_file_format = "jsonl" if staging else None
 
     started = time.perf_counter()
     # refresh is applied to the data load only (not the pipeline), so the follow-up audit
@@ -85,7 +92,7 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
         dlt.resource([load_info], name="_load_info", max_table_nesting=0),
         refresh=None,
         write_disposition="append",
-        loader_file_format=loader_file_format,
+        loader_file_format=audit_file_format,
     )
 
     validation_passed: bool | None = None
