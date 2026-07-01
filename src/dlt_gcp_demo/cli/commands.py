@@ -23,9 +23,7 @@ logger = get_logger(__name__)
 
 def _render_run_result(result: PipelineRunResult) -> None:
     """Print a pipeline run summary + per-table row counts as a rich table."""
-    validation = {True: "[green]passed[/green]", False: "[red]failed[/red]", None: "skipped"}[
-        result.validation_passed
-    ]
+    validation = {True: "[green]passed[/green]", False: "[red]failed[/red]", None: "skipped"}[result.validation_passed]
     console.print(
         f"[bold]{result.pipeline_name}[/bold] → {result.destination}:{result.dataset} "
         f"(row_limit={result.row_limit}, {result.duration_sec}s, validation: {validation})"
@@ -76,15 +74,18 @@ def show(name: str = typer.Argument(help="Pipeline name to inspect (see 'list-pi
     # pipeline's db file; for other destinations dlt resolves credentials from config as usual.
     env = os.environ.copy()
     if APP_CONFIG.PIPELINE_DESTINATION == "duckdb":
-        env["DESTINATION__DUCKDB__CREDENTIALS__DATABASE"] = (
-            f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/{spec.db_name}"
-        )
+        env["DESTINATION__DUCKDB__CREDENTIALS__DATABASE"] = f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/{spec.db_name}"
     # The dashboard renders dataset previews that can exceed marimo's default output cap;
     # raise it (unless the user already set their own value).
     env.setdefault("MARIMO_OUTPUT_MAX_BYTES", "50000000")
     cmd = [
-        sys.executable, "-m", "dlt",
-        "pipeline", "--pipelines-dir", APP_CONFIG.LOCAL_PIPELINES_DIR,
-        spec.pipeline_name, "show",
+        sys.executable,
+        "-m",
+        "dlt",
+        "pipeline",
+        "--pipelines-dir",
+        APP_CONFIG.LOCAL_PIPELINES_DIR,
+        spec.pipeline_name,
+        "show",
     ]
     raise typer.Exit(code=subprocess.run(cmd, env=env).returncode)

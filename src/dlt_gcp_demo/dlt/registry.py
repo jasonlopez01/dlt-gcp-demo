@@ -24,9 +24,7 @@ from dlt_gcp_demo.dlt.rest_api_pokemon import pokemon_pipeline
 logger = get_logger(__name__)
 
 # Register new pipelines by importing above and adding to list below
-REGISTRY: dict[str, PipelineSpec] = {
-    spec.name: spec for spec in [pokemon_pipeline]
-}
+REGISTRY: dict[str, PipelineSpec] = {spec.name: spec for spec in [pokemon_pipeline]}
 
 
 class UnknownPipelineError(KeyError):
@@ -77,9 +75,7 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
     # refresh is applied to the data load only (not the pipeline), so the follow-up audit
     # runs (refresh=None) don't inherit it — dlt resolves `refresh or self.refresh`, and a
     # pipeline-level refresh would drop the append-only _load_info/_load_validation tables.
-    load_info = pipeline.run(
-        spec.source(row_limit), refresh=spec.refresh, loader_file_format=loader_file_format
-    )
+    load_info = pipeline.run(spec.source(row_limit), refresh=spec.refresh, loader_file_format=loader_file_format)
     logger.info(load_info)
     # Capture row counts now, before the follow-up audit run overwrites the trace.
     row_counts = dict(pipeline.last_trace.last_normalize_info.row_counts)

@@ -46,6 +46,4 @@ def create_run(name: str, row_limit: int | None = None, full: bool = False) -> P
     try:
         return run_pipeline(name, row_limit=limit)
     except UnknownPipelineError as exc:
-        raise HTTPException(
-            status_code=404, detail=f"Unknown pipeline '{exc.name}'. Available: {exc.available}"
-        )
+        raise HTTPException(status_code=404, detail=f"Unknown pipeline '{exc.name}'. Available: {exc.available}")

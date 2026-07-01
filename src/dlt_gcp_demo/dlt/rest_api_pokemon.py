@@ -1,6 +1,6 @@
 """PokeAPI dlt pipeline: declares the `pokemon` PipelineSpec (source + count validation)."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import dlt
 import requests
@@ -46,9 +46,7 @@ def _id_from_url(record: dict) -> dict:
     return record
 
 
-def list_detail_resources(
-    path: str, *, table_name: str | None = None, row_limit: int | None = None
-) -> list[dict]:
+def list_detail_resources(path: str, *, table_name: str | None = None, row_limit: int | None = None) -> list[dict]:
     """Build the (list, detail) resource pair for a PokeAPI list/detail endpoint.
 
     path: hyphenated API path segment, e.g. 'pokemon-species'.
@@ -99,9 +97,7 @@ POKEAPI_RESOURCES = [
 ]
 # Maps each list endpoint path -> destination table, for validating the API 'count'
 # against loaded row counts. Derived from POKEAPI_RESOURCES so it can't drift.
-VALIDATION_MAP = {
-    path: (table_name or path.replace("-", "_")) for path, table_name in POKEAPI_RESOURCES
-}
+VALIDATION_MAP = {path: (table_name or path.replace("-", "_")) for path, table_name in POKEAPI_RESOURCES}
 
 
 def _build_resources(row_limit: int | None = None) -> list[dict]:
@@ -143,7 +139,7 @@ def validate_load_counts(pipeline: dlt.Pipeline) -> None:
     Note: the API count is fetched separately from the load, so a mismatch could in
     theory reflect data changing mid-run; for PokeAPI the catalog is effectively static.
     """
-    ran_at = datetime.now(timezone.utc)
+    ran_at = datetime.now(UTC)
     results = []
     with pipeline.sql_client() as client:
         for list_path, table in VALIDATION_MAP.items():
@@ -172,9 +168,7 @@ def validate_load_counts(pipeline: dlt.Pipeline) -> None:
 
     failed = [r for r in results if not r["passed"]]
     if failed:
-        details = ", ".join(
-            f"{r['table_name']} (expected {r['expected']}, got {r['actual']})" for r in failed
-        )
+        details = ", ".join(f"{r['table_name']} (expected {r['expected']}, got {r['actual']})" for r in failed)
         raise ValueError(f"Load count validation failed for: {details}")
 
 
