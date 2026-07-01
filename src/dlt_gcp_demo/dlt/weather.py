@@ -8,7 +8,8 @@ Two pipelines share the cities + transform but differ in freshness/load strategy
 - `weather_forecast` — the next 7 days, which change every run. Each run appends the forecast
   stamped with an `as_of` timestamp, accumulating a history of forecast snapshots (append).
 - `weather_history` — the immutable past (archive/reanalysis API). Incrementally backfilled by
-  date with a dlt cursor, so re-runs only load newly available days (merge on city+date).
+  date (cursor tracked in resource state), so re-runs only load new days plus a configurable
+  `lookback_days` window re-merged for late-arriving corrections (merge on city+date).
 """
 
 from collections.abc import Iterator
@@ -122,35 +123,57 @@ def _archive_window() -> tuple[date, date]:
 
 
 @dlt.resource(name="weather_history_daily", write_disposition="merge", primary_key=("city", "time"))
-def weather_history_daily(
-    row_limit: int | None = None,
-    cursor: dlt.sources.incremental[str] = dlt.sources.incremental("time"),
-) -> Iterator[dict]:
-    # Resume from the last loaded date (dlt tracks it in state); backfill window start on first run.
+def weather_history_daily(row_limit: int | None = None, lookback_days: int = 0) -> Iterator[dict]:
+    """Incrementally load daily archive data, resuming from the last loaded date in resource state.
+
+    We track the cursor manually (rather than dlt.sources.incremental) so a `lookback_days` window
+    is *re-fetched and re-merged* — dlt's incremental filter would instead drop rows <= last_value,
+    defeating the lookback. `merge` on (city, time) makes the re-fetched overlap idempotent while
+    still applying any late-arriving corrections.
+    """
     backfill_start, end = _archive_window()
-    start = cursor.last_value or backfill_start.isoformat()
+    last_loaded = dlt.current.resource_state().get("last_date")  # ISO date of newest date loaded
+    if last_loaded:
+        start = max(date.fromisoformat(last_loaded) - timedelta(days=lookback_days), backfill_start)
+    else:
+        start = backfill_start  # first run: full backfill window
+
     count = 0
+    max_date = last_loaded
     for city, lat, lon in CITIES:
         data = _fetch(
-            ARCHIVE_URL, lat, lon, start_date=start, end_date=end.isoformat(), daily=",".join(DAILY_VARIABLES)
+            ARCHIVE_URL,
+            lat,
+            lon,
+            start_date=start.isoformat(),
+            end_date=end.isoformat(),
+            daily=",".join(DAILY_VARIABLES),
         )
         for row in _rows_from_block(city, lat, lon, data["daily"]):
-            yield row  # dlt's incremental cursor filters out dates already loaded
+            yield row  # merge upserts on (city, time): idempotent + re-applies lookback corrections
+            max_date = row["time"] if max_date is None else max(max_date, row["time"])
             count += 1
             if row_limit and count >= row_limit:
+                dlt.current.resource_state()["last_date"] = max_date
                 return
+    dlt.current.resource_state()["last_date"] = max_date or end.isoformat()
 
 
 @dlt.source
-def weather_history_source(row_limit: int | None = None):
-    yield weather_history_daily(row_limit=row_limit)
+def weather_history_source(row_limit: int | None = None, lookback_days: int = 0):
+    yield weather_history_daily(row_limit=row_limit, lookback_days=lookback_days)
 
 
 weather_history_pipeline = PipelineSpec(
     name="weather_history",
     description="Open-Meteo historical daily weather (archive), incrementally backfilled by date",
-    source=lambda row_limit=None: weather_history_source(row_limit=row_limit),
+    # The lambda reads lookback_days off the spec (resolved at call time) so the spec is the single
+    # knob — re-fetch the last N days each run to catch late-arriving/corrected archive data.
+    source=lambda row_limit=None: weather_history_source(
+        row_limit=row_limit, lookback_days=weather_history_pipeline.lookback_days
+    ),
     pipeline_name="weather_history",
     db_name="weather_history.duckdb",
     refresh=None,  # incremental: preserve the date cursor + existing rows across runs
+    lookback_days=1,  # re-scan the last day each run for late archive corrections (0 = boundary only)
 )

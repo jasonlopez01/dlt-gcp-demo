@@ -68,6 +68,12 @@ class PipelineSpec(BaseModel):
     pipeline_name: str = Field(description="dlt pipeline name.")
     db_name: str = Field(description="Local DuckDB filename (ignored for BigQuery).")
     refresh: str | None = Field(default="drop_resources", description="dlt refresh mode for the run.")
+    lookback_days: int = Field(
+        default=0,
+        description="Incremental pipelines only: re-fetch this many days before the cursor each run "
+        "so `merge` re-applies late-arriving / corrected data (0 = boundary only). The source honors "
+        "it; the generic runner ignores it.",
+    )
     loader_file_format: str = Field(
         default="parquet",
         description="Staged-load file format when a staging destination is active (parquet is most "
