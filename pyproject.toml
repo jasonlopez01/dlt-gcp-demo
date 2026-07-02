@@ -27,6 +27,7 @@ dependencies = [
     "dlt[bigquery,gs]>=1.27.0",
     "pyarrow>=24.0.0",
     "psutil>=7.2.2",
+    "google-cloud-secret-manager>=2.20.0",
 ]
 
 [dependency-groups]

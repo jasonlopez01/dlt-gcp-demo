@@ -19,6 +19,7 @@ from dlt_gcp_demo.dlt.base import (
     resolve_destination,
     resolve_staging,
 )
+from dlt_gcp_demo.dlt.marketstack import stocks_pipeline, tickers_pipeline
 from dlt_gcp_demo.dlt.rest_api_pokemon import pokemon_pipeline
 from dlt_gcp_demo.dlt.weather import weather_forecast_pipeline, weather_history_pipeline
 
@@ -26,7 +27,14 @@ logger = get_logger(__name__)
 
 # Register new pipelines by importing above and adding to list below
 REGISTRY: dict[str, PipelineSpec] = {
-    spec.name: spec for spec in [pokemon_pipeline, weather_forecast_pipeline, weather_history_pipeline]
+    spec.name: spec
+    for spec in [
+        pokemon_pipeline,
+        weather_forecast_pipeline,
+        weather_history_pipeline,
+        stocks_pipeline,
+        tickers_pipeline,
+    ]
 }
 
 

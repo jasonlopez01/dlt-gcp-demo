@@ -67,6 +67,11 @@ class AppConfigModel(BaseSettings):
         description="gs:// URI for GCS load staging (bulk-load into BigQuery). None = no staging (streaming inserts).",
     )
 
+    # Secret references — the Secret Manager secret *id* (not the value), resolved at runtime.
+    MARKETSTACK_API_KEY_SECRET: str | None = Field(
+        default=None, description="GCP Secret Manager secret id holding the Marketstack API access key."
+    )
+
 
 # Load app config from a .env file in config/app_envs/, specified by filename via APP_CONFIG_FILE.
 if "APP_CONFIG_FILE" not in os.environ:
