@@ -48,13 +48,15 @@ All CLI commands address a pipeline by its short registry name (e.g. `pokemon`);
 
 The registered pipelines intentionally cover different data shapes and load strategies:
 
-| Pipeline | Data | Load strategy |
-|---|---|---|
-| `pokemon` | nested reference catalog | full replace (`refresh="drop_resources"`) |
-| `weather_forecast` | rolling 7-day forecast | **append** snapshots stamped with an `as_of` timestamp |
-| `weather_history` | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent) |
+| Pipeline | Source | Data | Load strategy |
+|---|---|---|---|
+| `pokemon` | PokeAPI | nested reference catalog | full replace (`refresh="drop_resources"`) |
+| `tickers` | Marketstack | ticker reference metadata | full replace |
+| `weather_forecast` | Open-Meteo | rolling 7-day forecast | **append** snapshots stamped with an `as_of` timestamp |
+| `weather_history` | Open-Meteo | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent) |
+| `stocks` | Marketstack | EOD prices + splits + dividends | **incremental** multi-resource — cursor + `merge` + `lookback_days` |
 
-**Incremental loading & late-arriving data.** `weather_history` resumes from a per-resource cursor (the newest date loaded, tracked in dlt resource state) and only fetches new days, using `write_disposition="merge"` so re-runs never duplicate. `PipelineSpec.lookback_days` re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (e.g. stock/financial APIs). Verified: with `lookback_days=1` a re-run re-loads the last 2 days, `lookback_days=3` re-loads the last 4, and the table stays idempotent (no duplicates) at any window size.
+**Incremental loading & late-arriving data.** `weather_history` and `stocks` resume from a per-resource cursor (the newest date loaded, tracked in dlt resource state) and only fetch new days, using `write_disposition="merge"` so re-runs never duplicate. `PipelineSpec.lookback_days` re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (stock prices get split/dividend-adjusted; the `stocks` pipeline uses `lookback_days=3`). Verified: with `lookback_days=1` a re-run re-loads the last 2 days, `lookback_days=3` re-loads the last 4, and the table stays idempotent (no duplicates) at any window size.
 
 ### Staging format & nested data (BigQuery)
 
@@ -100,9 +102,11 @@ dlt-gcp-demo/
 │   ├── dlt/                 # pipelines + shared runner
 │   │   ├── base.py          # PipelineSpec, PipelineRunResult, destination/staging
 │   │   ├── registry.py      # REGISTRY + run_pipeline
-│   │   └── rest_api_pokemon.py
+│   │   ├── rest_api_pokemon.py
+│   │   ├── weather.py       # weather_forecast + weather_history
+│   │   └── marketstack.py   # stocks + tickers
 │   ├── app/                 # reserved for application models/logic
-│   ├── utils/               # GCP auth, caching helpers
+│   ├── utils/               # GCP auth, Secret Manager, caching helpers
 │   └── config/              # App and environment config
 │       ├── app_config.py
 │       ├── gcp_env.py
@@ -132,3 +136,8 @@ Both have per-environment variants: `local`, `stage`, and `prod`.
 `.env` files are useful for specifying service and deployment configuration. Having a set of files make it easy to see and change values across environments - like certain constants, deployment settings, etc. Exactly the kinf of thing we want to be version-tracked and reviewable in PRs.
 
 Any secrets needed should be managed via a secret manager (e.g., GCP Secret Manager) and fetched at runtime, rather than stored in static configuration files. Instead of specifying an API key or database password in a `.env` file, specify the secret's URI, ID, or resource path so it can be securely fetched at runtime. If secrets in a local file are needed, a gitignored file like `secrets.env` or `secrets.prod.env` could be added.
+
+**This project implements that pattern** (rather than dlt's usual toml/env-var secrets):
+
+- `utils/gcp_secrets.get_secret(secret_id)` reads a secret from **GCP Secret Manager** at runtime, using the same identity as BigQuery — impersonating `BIGQUERY_SERVICE_ACCOUNT` locally, ADC / Workload Identity when deployed (the service account needs `roles/secretmanager.secretAccessor`).
+- Config holds only the secret **id**, not the value — e.g. `MARKETSTACK_API_KEY_SECRET="marketstack-api-key"`. The `stocks` / `tickers` pipelines resolve the Marketstack API key this way inside the source, so the key never touches a file.
