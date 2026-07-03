@@ -15,7 +15,7 @@ from dlt_gcp_demo.config.gcp_env import GCP_ENV_DATA
 from dlt_gcp_demo.utils.cache import timed_lru_cache
 from dlt_gcp_demo.utils.gcp_auth.service_account import get_credentials
 
-SECRET_CACHE_LIFETIME_SECONDS = 300
+SECRET_CACHE_LIFETIME_SECONDS = 600
 
 
 def _credentials():

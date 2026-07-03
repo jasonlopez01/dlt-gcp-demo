@@ -67,9 +67,22 @@ class AppConfigModel(BaseSettings):
         description="gs:// URI for GCS load staging (bulk-load into BigQuery). None = no staging (streaming inserts).",
     )
 
+    # Shopify
+    SHOPIFY_STORE_DOMAIN: str | None = Field(
+        default=None, description="Shopify store domain, e.g. 'my-dev-store.myshopify.com'."
+    )
+
     # Secret references — the Secret Manager secret *id* (not the value), resolved at runtime.
     MARKETSTACK_API_KEY_SECRET: str | None = Field(
         default=None, description="GCP Secret Manager secret id holding the Marketstack API access key."
+    )
+    # Shopify uses the OAuth client credentials grant (no static token); these hold the app's
+    # client id / secret, exchanged at runtime for a 24h Admin API access token.
+    SHOPIFY_CLIENT_ID_SECRET: str | None = Field(
+        default=None, description="GCP Secret Manager secret id holding the Shopify app client id."
+    )
+    SHOPIFY_CLIENT_SECRET_SECRET: str | None = Field(
+        default=None, description="GCP Secret Manager secret id holding the Shopify app client secret."
     )
 
 

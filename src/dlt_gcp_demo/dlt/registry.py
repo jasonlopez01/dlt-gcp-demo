@@ -21,6 +21,7 @@ from dlt_gcp_demo.dlt.base import (
 )
 from dlt_gcp_demo.dlt.marketstack import stocks_pipeline, tickers_pipeline
 from dlt_gcp_demo.dlt.rest_api_pokemon import pokemon_pipeline
+from dlt_gcp_demo.dlt.shopify import shopify_pipeline
 from dlt_gcp_demo.dlt.weather import weather_forecast_pipeline, weather_history_pipeline
 
 logger = get_logger(__name__)
@@ -34,6 +35,7 @@ REGISTRY: dict[str, PipelineSpec] = {
         weather_history_pipeline,
         stocks_pipeline,
         tickers_pipeline,
+        shopify_pipeline,
     ]
 }
 
