@@ -15,6 +15,7 @@ from datetime import date, timedelta
 
 import dlt
 import requests
+from dlt.common.exceptions import TerminalValueError
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.dlt.base import PipelineSpec
@@ -36,7 +37,8 @@ EOD_FIELDS = ["open", "high", "low", "close", "volume", "adj_close", "exchange"]
 def _access_key() -> str:
     secret_id = APP_CONFIG.MARKETSTACK_API_KEY_SECRET
     if not secret_id:
-        raise ValueError("MARKETSTACK_API_KEY_SECRET is not set — configure the Secret Manager secret id.")
+        # terminal: config error, not retryable (see registry._is_retryable)
+        raise TerminalValueError("MARKETSTACK_API_KEY_SECRET is not set — configure the Secret Manager secret id.")
     return get_secret(secret_id)
 
 

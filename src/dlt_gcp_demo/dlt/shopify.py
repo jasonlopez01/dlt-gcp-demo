@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 
 import dlt
 import requests
+from dlt.common.exceptions import TerminalValueError
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.dlt.base import PipelineSpec
@@ -31,7 +32,8 @@ MAX_THROTTLE_RETRIES = 5
 def _store_domain() -> str:
     domain = APP_CONFIG.SHOPIFY_STORE_DOMAIN
     if not domain:
-        raise ValueError("SHOPIFY_STORE_DOMAIN is not set — configure the store domain.")
+        # terminal: config error, not retryable (see registry._is_retryable)
+        raise TerminalValueError("SHOPIFY_STORE_DOMAIN is not set — configure the store domain.")
     return domain
 
 

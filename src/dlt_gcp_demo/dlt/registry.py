@@ -7,8 +7,11 @@ a `PipelineSpec` in its module (see `dlt.base`) and add it to `REGISTRY` below.
 """
 
 import time
+from collections.abc import Callable
 
 import dlt
+from dlt.common.exceptions import TerminalException
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
@@ -25,6 +28,41 @@ from dlt_gcp_demo.dlt.shopify import shopify_pipeline
 from dlt_gcp_demo.dlt.weather import weather_forecast_pipeline, weather_history_pipeline
 
 logger = get_logger(__name__)
+
+RETRY_ATTEMPTS = 3
+
+
+def _is_retryable(ex: BaseException) -> bool:
+    """Retry transient failures on any step, but never terminal ones (bad config, 4xx, schema).
+
+    dlt wraps a resource error in a (non-terminal) ResourceExtractionError, so a `TerminalException`
+    ends up nested a couple levels deep — dlt's own `retry_load` only checks one level and would
+    retry it. We walk the whole cause/context chain instead.
+    """
+    cur: BaseException | None = ex
+    while cur is not None:
+        if isinstance(cur, TerminalException):
+            return False
+        cur = cur.__cause__ or cur.__context__
+    return True
+
+
+def _run_with_retry(pipeline: dlt.Pipeline, build_source: Callable[[], object], **run_kwargs) -> object:
+    """Run the data load, retrying transient failures with exponential backoff.
+
+    Only transient errors retry; terminal ones (see `_is_retryable`) propagate immediately. The
+    source is rebuilt each attempt because its generators are single-use. dlt commits pipeline
+    state atomically with the load, so a failed-then-retried run resumes from the prior cursor.
+    """
+    for attempt in Retrying(
+        stop=stop_after_attempt(RETRY_ATTEMPTS),
+        wait=wait_exponential(multiplier=2, min=4, max=60),
+        retry=retry_if_exception(_is_retryable),
+        reraise=True,
+    ):
+        with attempt:
+            return pipeline.run(build_source(), **run_kwargs)
+
 
 # Register new pipelines by importing above and adding to list below
 REGISTRY: dict[str, PipelineSpec] = {
@@ -92,7 +130,15 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
     # refresh is applied to the data load only (not the pipeline), so the follow-up audit
     # runs (refresh=None) don't inherit it — dlt resolves `refresh or self.refresh`, and a
     # pipeline-level refresh would drop the append-only _load_info/_load_validation tables.
-    load_info = pipeline.run(spec.source(row_limit), refresh=spec.refresh, loader_file_format=loader_file_format)
+    load_info = _run_with_retry(
+        pipeline,
+        lambda: spec.source(row_limit),
+        refresh=spec.refresh,
+        loader_file_format=loader_file_format,
+    )
+    # Fail the run if any load job failed. dlt defaults raise_on_failed_jobs=True (so this is
+    # usually redundant), but the explicit check guards against that config being disabled.
+    load_info.raise_on_failed_jobs()
     logger.info(load_info)
     # Capture row counts now, before the follow-up audit run overwrites the trace.
     row_counts = dict(pipeline.last_trace.last_normalize_info.row_counts)

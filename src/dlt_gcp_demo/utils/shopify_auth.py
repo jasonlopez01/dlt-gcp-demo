@@ -9,6 +9,7 @@ https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/c
 """
 
 import requests
+from dlt.common.exceptions import TerminalValueError
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.utils.cache import timed_lru_cache
@@ -21,7 +22,8 @@ TOKEN_CACHE_LIFETIME_SECONDS = 12 * 3600  # well under Shopify's 24h token expir
 def get_admin_token(store_domain: str) -> str:
     """Exchange the app's client id/secret (from Secret Manager) for a 24h Admin API access token."""
     if not (APP_CONFIG.SHOPIFY_CLIENT_ID_SECRET and APP_CONFIG.SHOPIFY_CLIENT_SECRET_SECRET):
-        raise ValueError("SHOPIFY_CLIENT_ID_SECRET / SHOPIFY_CLIENT_SECRET_SECRET are not configured.")
+        # terminal: config error, not retryable (see registry._is_retryable)
+        raise TerminalValueError("SHOPIFY_CLIENT_ID_SECRET / SHOPIFY_CLIENT_SECRET_SECRET are not configured.")
     resp = requests.post(
         f"https://{store_domain}/admin/oauth/access_token",
         data={
