@@ -177,7 +177,7 @@ def validate_load_counts(pipeline: dlt.Pipeline) -> None:
 pokemon_pipeline = PipelineSpec(
     name="pokemon",
     description="PokeAPI reference data (pokemon, species, evolution, ...)",
-    source=lambda row_limit=None: pokemon_source(row_limit=row_limit),
+    source=lambda p: pokemon_source(row_limit=p.row_limit),  # reference: window ignored
     pipeline_name="rest_api_pokemon",
     db_name="rest_api_pokemon.duckdb",
     refresh="drop_resources",

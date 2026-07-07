@@ -13,12 +13,12 @@ Two pipelines share the cities + transform but differ in freshness/load strategy
 """
 
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import dlt
 import requests
 
-from dlt_gcp_demo.dlt.base import PipelineSpec
+from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, parse_datetime, resolve_load_window
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
@@ -106,7 +106,7 @@ def weather_forecast_source(row_limit: int | None = None):
 weather_forecast_pipeline = PipelineSpec(
     name="weather_forecast",
     description="Open-Meteo 7-day forecast, appended each run with an 'as of' snapshot timestamp",
-    source=lambda row_limit=None: weather_forecast_source(row_limit=row_limit),
+    source=lambda p: weather_forecast_source(row_limit=p.row_limit),  # forward-only: window ignored
     pipeline_name="weather_forecast",
     db_name="weather_forecast.duckdb",
     refresh=None,  # append snapshots — don't drop prior runs
@@ -116,27 +116,41 @@ weather_forecast_pipeline = PipelineSpec(
 # ── weather_history: incremental backfill from the archive API, by date ──
 
 
-def _archive_window() -> tuple[date, date]:
-    """The backfill window: HISTORY_BACKFILL_DAYS ending ARCHIVE_LAG_DAYS before today."""
-    end = date.today() - timedelta(days=ARCHIVE_LAG_DAYS)
+def _archive_window() -> tuple[datetime, datetime]:
+    """Default backfill window (UTC datetimes): HISTORY_BACKFILL_DAYS ending ARCHIVE_LAG_DAYS ago."""
+    end = datetime.now(UTC) - timedelta(days=ARCHIVE_LAG_DAYS)
     return end - timedelta(days=HISTORY_BACKFILL_DAYS), end
 
 
 @dlt.resource(name="weather_history_daily", write_disposition="merge", primary_key=("city", "time"))
-def weather_history_daily(row_limit: int | None = None, lookback_days: int = 0) -> Iterator[dict]:
-    """Incrementally load daily archive data, resuming from the last loaded date in resource state.
+def weather_history_daily(
+    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
+) -> Iterator[dict]:
+    """Incrementally load daily archive data. `resolve_load_window` picks the [start, end] range: an
+    explicit backfill `window`, else resume from the cursor minus a `lookback_days` re-merge window,
+    else the full backfill.
 
     We track the cursor manually (rather than dlt.sources.incremental) so a `lookback_days` window
     is *re-fetched and re-merged* — dlt's incremental filter would instead drop rows <= last_value,
     defeating the lookback. `merge` on (city, time) makes the re-fetched overlap idempotent while
     still applying any late-arriving corrections.
     """
-    backfill_start, end = _archive_window()
+    default_start, default_end = _archive_window()
     last_loaded = dlt.current.resource_state().get("last_date")  # ISO date of newest date loaded
-    if last_loaded:
-        start = max(date.fromisoformat(last_loaded) - timedelta(days=lookback_days), backfill_start)
-    else:
-        start = backfill_start  # first run: full backfill window
+    start_dt, end_dt = resolve_load_window(
+        cursor=parse_datetime(last_loaded) if last_loaded else None,
+        lookback_days=lookback_days,
+        default_start=default_start,
+        default_end=default_end,
+        window=window,
+    )
+    # date-grain: truncate. Clamp the end to archive availability — the reanalysis API has no data
+    # for the most recent ~ARCHIVE_LAG_DAYS, so an explicit window.end past that would return empty.
+    start, end = start_dt.date(), min(end_dt.date(), default_end.date())
+    if start > end:
+        # The whole requested window sits inside the archive lag zone (no data available yet).
+        # Yield nothing and leave the cursor untouched rather than sending start > end to the API.
+        return
 
     count = 0
     max_date = last_loaded
@@ -160,8 +174,8 @@ def weather_history_daily(row_limit: int | None = None, lookback_days: int = 0) 
 
 
 @dlt.source
-def weather_history_source(row_limit: int | None = None, lookback_days: int = 0):
-    yield weather_history_daily(row_limit=row_limit, lookback_days=lookback_days)
+def weather_history_source(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None):
+    yield weather_history_daily(row_limit=row_limit, lookback_days=lookback_days, window=window)
 
 
 weather_history_pipeline = PipelineSpec(
@@ -169,11 +183,12 @@ weather_history_pipeline = PipelineSpec(
     description="Open-Meteo historical daily weather (archive), incrementally backfilled by date",
     # The lambda reads lookback_days off the spec (resolved at call time) so the spec is the single
     # knob — re-fetch the last N days each run to catch late-arriving/corrected archive data.
-    source=lambda row_limit=None: weather_history_source(
-        row_limit=row_limit, lookback_days=weather_history_pipeline.lookback_days
+    source=lambda p: weather_history_source(
+        row_limit=p.row_limit, lookback_days=weather_history_pipeline.lookback_days, window=p.window
     ),
     pipeline_name="weather_history",
     db_name="weather_history.duckdb",
     refresh=None,  # incremental: preserve the date cursor + existing rows across runs
     lookback_days=1,  # re-scan the last day each run for late archive corrections (0 = boundary only)
+    grain="day",  # date-level cursor; backfillable via --start/--end
 )

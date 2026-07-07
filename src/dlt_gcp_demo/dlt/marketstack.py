@@ -11,14 +11,14 @@ The Marketstack API key is resolved from GCP Secret Manager at run time (config 
 """
 
 from collections.abc import Callable, Iterator
-from datetime import date, timedelta
+from datetime import UTC, datetime, timedelta
 
 import dlt
 import requests
 from dlt.common.exceptions import TerminalValueError
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
-from dlt_gcp_demo.dlt.base import PipelineSpec
+from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, parse_datetime, resolve_load_window
 from dlt_gcp_demo.utils.gcp_secrets import get_secret
 
 BASE_URL = "https://api.marketstack.com/v1"
@@ -65,19 +65,28 @@ def _fetch_paginated(path: str, **params: object) -> Iterator[dict]:
 
 
 def _incremental_by_date(
-    path: str, backfill_days: int, clean: Callable[[dict], dict], row_limit: int | None, lookback_days: int
+    path: str,
+    backfill_days: int,
+    clean: Callable[[dict], dict],
+    row_limit: int | None,
+    lookback_days: int,
+    window: LoadWindow | None,
 ) -> Iterator[dict]:
-    """Shared incremental-by-date load: resume from the cursor in resource state, re-fetching a
-    `lookback_days` window so `merge` re-applies revisions. Records are cleaned to flat rows with
-    a `date` (trading day) cursor/key.
+    """Shared incremental-by-date load. `resolve_load_window` picks the [start, end] range: an
+    explicit backfill `window`, else resume from the cursor minus a `lookback_days` re-merge window,
+    else the full backfill. Records are cleaned to flat rows with a `date` (trading day) cursor/key.
     """
-    end = date.today()
-    backfill_start = end - timedelta(days=backfill_days)
+    default_end = datetime.now(UTC)
+    default_start = default_end - timedelta(days=backfill_days)
     last_loaded = dlt.current.resource_state().get("last_date")
-    if last_loaded:
-        start = max(date.fromisoformat(last_loaded) - timedelta(days=lookback_days), backfill_start)
-    else:
-        start = backfill_start
+    start_dt, end_dt = resolve_load_window(
+        cursor=parse_datetime(last_loaded) if last_loaded else None,
+        lookback_days=lookback_days,
+        default_start=default_start,
+        default_end=default_end,
+        window=window,
+    )
+    start, end = start_dt.date(), end_dt.date()  # date-grain: truncate to trading days
 
     count = 0
     max_date = last_loaded
@@ -107,35 +116,44 @@ def _clean_dividend(r: dict) -> dict:
 
 
 @dlt.resource(name="stock_eod", write_disposition="merge", primary_key=("symbol", "date"))
-def stock_eod(row_limit: int | None = None, lookback_days: int = 0) -> Iterator[dict]:
-    yield from _incremental_by_date("eod", EOD_BACKFILL_DAYS, _clean_eod, row_limit, lookback_days)
+def stock_eod(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _incremental_by_date("eod", EOD_BACKFILL_DAYS, _clean_eod, row_limit, lookback_days, window)
 
 
 @dlt.resource(name="stock_splits", write_disposition="merge", primary_key=("symbol", "date"))
-def stock_splits(row_limit: int | None = None, lookback_days: int = 0) -> Iterator[dict]:
-    yield from _incremental_by_date("splits", SPLITS_BACKFILL_DAYS, _clean_split, row_limit, lookback_days)
+def stock_splits(
+    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
+) -> Iterator[dict]:
+    yield from _incremental_by_date("splits", SPLITS_BACKFILL_DAYS, _clean_split, row_limit, lookback_days, window)
 
 
 @dlt.resource(name="stock_dividends", write_disposition="merge", primary_key=("symbol", "date"))
-def stock_dividends(row_limit: int | None = None, lookback_days: int = 0) -> Iterator[dict]:
-    yield from _incremental_by_date("dividends", DIVIDENDS_BACKFILL_DAYS, _clean_dividend, row_limit, lookback_days)
+def stock_dividends(
+    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
+) -> Iterator[dict]:
+    yield from _incremental_by_date(
+        "dividends", DIVIDENDS_BACKFILL_DAYS, _clean_dividend, row_limit, lookback_days, window
+    )
 
 
 @dlt.source
-def stocks_source(row_limit: int | None = None, lookback_days: int = 0):
-    yield stock_eod(row_limit=row_limit, lookback_days=lookback_days)
-    yield stock_splits(row_limit=row_limit, lookback_days=lookback_days)
-    yield stock_dividends(row_limit=row_limit, lookback_days=lookback_days)
+def stocks_source(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None):
+    yield stock_eod(row_limit=row_limit, lookback_days=lookback_days, window=window)
+    yield stock_splits(row_limit=row_limit, lookback_days=lookback_days, window=window)
+    yield stock_dividends(row_limit=row_limit, lookback_days=lookback_days, window=window)
 
 
 stocks_pipeline = PipelineSpec(
     name="stocks",
     description="Marketstack EOD prices, splits & dividends (AAPL, MSFT, GOOGL, AMZN, NVDA, TSLA)",
-    source=lambda row_limit=None: stocks_source(row_limit=row_limit, lookback_days=stocks_pipeline.lookback_days),
+    source=lambda p: stocks_source(
+        row_limit=p.row_limit, lookback_days=stocks_pipeline.lookback_days, window=p.window
+    ),
     pipeline_name="marketstack",
     db_name="marketstack.duckdb",
     refresh=None,  # incremental: preserve the date cursor + existing rows across runs
     lookback_days=3,  # stocks get revised (splits/dividends/corrections) — re-scan the last few days
+    grain="day",  # date-level cursor; backfillable via --start/--end
 )
 
 
@@ -173,7 +191,7 @@ def tickers_source(row_limit: int | None = None):
 tickers_pipeline = PipelineSpec(
     name="tickers",
     description="Marketstack ticker reference data for the tracked symbols (catalog / join table)",
-    source=lambda row_limit=None: tickers_source(row_limit=row_limit),
+    source=lambda p: tickers_source(row_limit=p.row_limit),  # reference: window ignored
     pipeline_name="marketstack_tickers",
     db_name="marketstack_tickers.duckdb",
     refresh="drop_resources",  # reference data — full replace each run

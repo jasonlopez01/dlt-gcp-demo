@@ -1,0 +1,163 @@
+"""Unit tests for the backfill window primitives and the CLI/API backfill gate."""
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from dlt_gcp_demo.dlt import marketstack, shopify
+from dlt_gcp_demo.dlt.base import LoadWindow, parse_window, resolve_load_window
+from dlt_gcp_demo.main_api import app as api_app
+from dlt_gcp_demo.main_cli import app as cli_app
+
+runner = CliRunner()
+client = TestClient(api_app)
+
+
+########################################################
+# Test parse_window
+########################################################
+
+def test_parse_window_none_is_scheduled_mode():
+    assert parse_window(None, None) is None
+
+
+def test_parse_window_date_only_start():
+    win = parse_window("2024-01-01", None)
+    assert win == LoadWindow(datetime(2024, 1, 1, tzinfo=UTC), None)
+
+
+def test_parse_window_iso_timestamps_normalized_to_utc():
+    win = parse_window("2024-06-01T06:00:00Z", "2024-06-02")
+    assert win.start == datetime(2024, 6, 1, 6, tzinfo=UTC)
+    assert win.end == datetime(2024, 6, 2, tzinfo=UTC)
+
+
+def test_parse_window_end_without_start_rejected():
+    with pytest.raises(ValueError, match="start is required"):
+        parse_window(None, "2024-01-01")
+
+
+def test_parse_window_end_before_start_rejected():
+    with pytest.raises(ValueError, match="on or after"):
+        parse_window("2024-02-01", "2024-01-01")
+
+
+########################################################
+# Test resolve_load_window
+########################################################
+
+DEFAULT_END = datetime(2026, 6, 14, tzinfo=UTC)
+DEFAULT_START = DEFAULT_END - timedelta(days=30)
+DEFAULT_LOOKBACK_DAYS = 3
+
+def test_resolve_explicit_window_bypasses_cursor_and_lookback():
+    win = LoadWindow(datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 3, 1, tzinfo=UTC))
+    start, end = resolve_load_window(
+        cursor=datetime(2026, 6, 10, tzinfo=UTC),
+        lookback_days=3,
+        default_start=DEFAULT_START,
+        default_end=DEFAULT_END,
+        window=win,
+    )
+    assert (start, end) == (win.start, win.end)
+
+
+def test_resolve_explicit_window_open_end_uses_default_end():
+    win = LoadWindow(datetime(2024, 1, 1, tzinfo=UTC), None)
+    start, end = resolve_load_window(
+        cursor=None, lookback_days=3, default_start=DEFAULT_START, default_end=DEFAULT_END, window=win
+    )
+    assert (start, end) == (win.start, DEFAULT_END)
+
+
+def test_resolve_cursor_applies_lookback_clamped_to_default_start():
+    cursor = datetime(2026, 6, 10, tzinfo=UTC)
+    start, end = resolve_load_window(
+        cursor=cursor, lookback_days=3, default_start=DEFAULT_START, default_end=DEFAULT_END, window=None
+    )
+    assert (start, end) == (cursor - timedelta(days=3), DEFAULT_END)
+
+
+def test_resolve_cursor_lookback_cannot_predate_backfill_start():
+    cursor = DEFAULT_START + timedelta(days=1)
+    start, _ = resolve_load_window(
+        cursor=cursor, lookback_days=30, default_start=DEFAULT_START, default_end=DEFAULT_END, window=None
+    )
+    assert start == DEFAULT_START
+
+
+def test_resolve_first_run_uses_full_default_window():
+    start, end = resolve_load_window(
+        cursor=None, lookback_days=3, default_start=DEFAULT_START, default_end=DEFAULT_END, window=None
+    )
+    assert (start, end) == (DEFAULT_START, DEFAULT_END)
+
+
+########################################################
+# Test CLI/API backfill gate: reference pipelines reject a window (no network hit — raised before the load)
+########################################################
+
+def test_cli_backfill_on_reference_pipeline_rejected():
+    result = runner.invoke(cli_app, ["run", "pokemon", "--start", "2024-01-01"])
+    assert result.exit_code != 0
+    assert "not backfillable" in result.output.lower()
+
+
+def test_cli_bad_window_rejected():
+    result = runner.invoke(cli_app, ["run", "stocks", "--end", "2024-01-01"])
+    assert result.exit_code != 0
+    assert "start is required" in result.output.lower()
+
+
+def test_api_backfill_on_reference_pipeline_returns_422():
+    response = client.post("/api/pipelines/pokemon/runs", params={"start": "2024-01-01"})
+    assert response.status_code == 422
+    assert "not backfillable" in response.json()["detail"].lower()
+
+
+########################################################
+# Test the crux: a backfill over OLD data must not regress a newer stored cursor.
+# The sources seed max_date/max_updated from the existing cursor and only advance via max(...),
+# so an old backfill leaves last_date / last_updated_at untouched. These mock resource state + the
+# network fetch to assert that property directly (the one bug that would quietly corrupt state).
+########################################################
+
+
+def test_marketstack_backfill_does_not_regress_newer_cursor():
+    state = {"last_date": "2026-07-01"}  # a newer scheduled cursor already in place
+    old_records = [{"symbol": "AAPL", "date": "2024-01-02"}]
+    window = LoadWindow(datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 1, 5, tzinfo=UTC))
+    with (
+        patch("dlt.current.resource_state", return_value=state),
+        patch.object(marketstack, "_fetch_paginated", return_value=iter(old_records)),
+    ):
+        rows = list(marketstack._incremental_by_date("eod", 30, marketstack._clean_eod, None, 3, window))
+    assert [r["date"] for r in rows] == ["2024-01-02"]  # the old window was loaded
+    assert state["last_date"] == "2026-07-01"  # cursor NOT rewound to the backfill window
+
+
+def test_shopify_backfill_does_not_regress_newer_cursor():
+    state = {"last_updated_at": "2026-07-01T00:00:00Z"}  # newer scheduled cursor (ISO timestamp)
+    node = {
+        "id": "gid://shopify/Order/1",
+        "name": "#1001",
+        "createdAt": "2024-01-02T00:00:00Z",
+        "updatedAt": "2024-01-02T00:00:00Z",
+        "displayFinancialStatus": "PAID",
+        "displayFulfillmentStatus": "FULFILLED",
+        "currentTotalPriceSet": {"shopMoney": {"amount": "1.00", "currencyCode": "USD"}},
+        "customer": {"id": "gid://shopify/Customer/1"},
+        "lineItems": {"edges": []},
+    }
+    body = {"data": {"orders": {"edges": [{"node": node}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}
+    window = LoadWindow(datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 1, 5, tzinfo=UTC))
+    with (
+        patch("dlt.current.resource_state", return_value=state),
+        patch.object(shopify, "_graphql", return_value=body),
+    ):
+        rows = list(shopify._load_connection(shopify.ORDERS_QUERY, "orders", shopify._clean_order, None, 7, window))
+    assert [r["updated_at"] for r in rows] == ["2024-01-02T00:00:00Z"]  # the old window was loaded
+    assert state["last_updated_at"] == "2026-07-01T00:00:00Z"  # cursor NOT rewound

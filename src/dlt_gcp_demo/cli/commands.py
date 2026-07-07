@@ -8,8 +8,9 @@ from rich.table import Table
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
-from dlt_gcp_demo.dlt.base import PipelineRunResult
+from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
+    NotBackfillableError,
     UnknownPipelineError,
     get_spec,
     list_pipelines,
@@ -24,9 +25,13 @@ logger = get_logger(__name__)
 def _render_run_result(result: PipelineRunResult) -> None:
     """Print a pipeline run summary + per-table row counts as a rich table."""
     validation = {True: "[green]passed[/green]", False: "[red]failed[/red]", None: "skipped"}[result.validation_passed]
+    backfill = ""
+    if result.window_start:
+        end = result.window_end.isoformat() if result.window_end else "now"
+        backfill = f", backfill: {result.window_start.isoformat()} → {end}"
     console.print(
         f"[bold]{result.pipeline_name}[/bold] → {result.destination}:{result.dataset} "
-        f"(row_limit={result.row_limit}, {result.duration_sec}s, validation: {validation})"
+        f"(row_limit={result.row_limit}, {result.duration_sec}s, validation: {validation}{backfill})"
     )
     table = Table("Table", "Rows")
     for name, count in sorted(result.row_counts.items()):
@@ -39,14 +44,40 @@ def run(
     name: str = typer.Argument(help="Pipeline name to run (see 'list-pipelines')."),
     row_limit: int | None = typer.Option(None, "--row-limit", help="Cap each resource to N records."),
     full: bool = typer.Option(False, "--full", help="Full load; ignore the configured row limit."),
+    start: str | None = typer.Option(
+        None, "--start", help="Backfill window start (date 'YYYY-MM-DD' or ISO timestamp); incremental pipelines only."
+    ),
+    end: str | None = typer.Option(
+        None,
+        "--end",
+        help="Backfill window end (default: now). A date is midnight UTC — an exclusive instant, so "
+        "for hour-grain pipelines (e.g. shopify) pass a timestamp to include that day.",
+    ),
 ) -> None:
-    """Run a registered dlt pipeline by name."""
+    """Run a registered dlt pipeline by name.
+
+    With no --start/--end the pipeline runs incrementally (cursor-driven). Passing a window
+    backfills exactly that range; reference/forecast pipelines reject it.
+    """
     limit = None if full else (row_limit if row_limit is not None else APP_CONFIG.PIPELINE_ROW_LIMIT)
+    # Parse the window first: a bad --start/--end is a request error, distinct from a run failure.
     try:
-        result = run_pipeline(name, row_limit=limit)
+        window = parse_window(start, end)
+    except ValueError as exc:
+        logger.error("invalid backfill window", pipeline=name, error=str(exc))
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    # Run errors are handled by type; a load/validation failure (e.g. a ValueError from validate_fn)
+    # is left to propagate as a real failure rather than being mislabeled an invalid request.
+    try:
+        result = run_pipeline(name, RunParams(row_limit=limit, window=window))
     except UnknownPipelineError as exc:
         logger.error("unknown pipeline", pipeline=name)
         console.print(f"[red]Unknown pipeline '{name}'.[/red] Available: {exc.available}")
+        raise typer.Exit(code=1)
+    except NotBackfillableError as exc:
+        logger.error("pipeline not backfillable", pipeline=name)
+        console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     _render_run_result(result)
 

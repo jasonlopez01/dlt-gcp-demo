@@ -18,6 +18,7 @@ from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.dlt.base import (
     PipelineRunResult,
     PipelineSpec,
+    RunParams,
     dataset_name,
     resolve_destination,
     resolve_staging,
@@ -87,6 +88,14 @@ class UnknownPipelineError(KeyError):
         super().__init__(f"Unknown pipeline {name!r}. Available: {self.available}")
 
 
+class NotBackfillableError(ValueError):
+    """Raised when a start/end window is given for a pipeline that has no cursor (grain is None)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        super().__init__(f"Pipeline {name!r} is not backfillable (reference/forecast data); omit --start/--end.")
+
+
 def list_pipelines() -> list[PipelineSpec]:
     """Return all registered pipelines."""
     return list(REGISTRY.values())
@@ -99,9 +108,17 @@ def get_spec(name: str) -> PipelineSpec:
     return REGISTRY[name]
 
 
-def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResult:
-    """Run a registered pipeline by name. Raises UnknownPipelineError for unknown names."""
+def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResult:
+    """Run a registered pipeline by name.
+
+    `params.window` selects the run mode: None = scheduled incremental (cursor-driven), a LoadWindow
+    = explicit backfill. Raises UnknownPipelineError for unknown names, NotBackfillableError when a
+    window is given for a pipeline with no cursor (grain is None).
+    """
     spec = get_spec(name)
+    if params.window and spec.grain is None:
+        raise NotBackfillableError(name)
+    row_limit = params.row_limit
 
     # SEAM: a concurrency guard (reject overlapping runs of the same pipeline) will wrap this
     # body when the API lands — see PIPELINE_HANDLERS_PLAN.md §2c. CLI runs are sequential.
@@ -132,7 +149,7 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
     # pipeline-level refresh would drop the append-only _load_info/_load_validation tables.
     load_info = _run_with_retry(
         pipeline,
-        lambda: spec.source(row_limit),
+        lambda: spec.source(params),
         refresh=spec.refresh,
         loader_file_format=loader_file_format,
     )
@@ -166,4 +183,6 @@ def run_pipeline(name: str, *, row_limit: int | None = None) -> PipelineRunResul
         load_ids=load_info.loads_ids,
         validation_passed=validation_passed,
         duration_sec=time.perf_counter() - started,
+        window_start=params.window.start if params.window else None,
+        window_end=params.window.end if params.window else None,
     )
