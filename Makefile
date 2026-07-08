@@ -1,4 +1,4 @@
-.PHONY: setup install lint test start-api execute-job deploy_gcr deploy_gcrj help
+.PHONY: setup install lint test start-api execute-job invoke-api deploy_gcr deploy_gcrj help
 
 # ── Help ──────────────────────────────────────────────────────────────────────
 
@@ -51,6 +51,18 @@ ifndef DEPLOY_CONFIG
 	$(error DEPLOY_CONFIG is required. Usage: make execute-job DEPLOY_CONFIG=prod.deploy.env)
 endif
 	bash ./scripts/execute_cloud_run_job.sh $(DEPLOY_CONFIG) $(ARGS)
+
+
+# Usage:
+#   make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="--list"
+#   make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="pokemon --full"
+#   make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="stocks --start 2024-01-01 --end 2024-03-01"
+
+invoke-api: ## Call the deployed Cloud Run API behind IAM (DEPLOY_CONFIG=<file> ARGS="<pipeline> [flags] | --health | --list")
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="pokemon --full")
+endif
+	bash ./scripts/invoke_cloud_run.sh $(DEPLOY_CONFIG) $(ARGS)
 
 
 
