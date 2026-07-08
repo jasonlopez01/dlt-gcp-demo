@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from dlt_gcp_demo.api.pipelines import router as pipelines_router
 from dlt_gcp_demo.config.app_config import APP_CONFIG
+from dlt_gcp_demo.config.gcp_env import GCP_ENV_DATA
 from dlt_gcp_demo.config.logging_config import configure_logging, get_logger
 
 configure_logging(APP_CONFIG.LOG_LEVEL, APP_CONFIG.APP_ENV)
@@ -28,8 +29,9 @@ async def logging_middleware(request: Request, call_next: Callable[[Request], Aw
     trace_value = trace_header.split("/")[0] if trace_header else None
 
     ctx: dict = dict(request_id=request_id, method=request.method, path=request.url.path)
-    if trace_value:
-        ctx["logging.googleapis.com/trace"] = trace_value
+    if trace_value and GCP_ENV_DATA.IS_DEPLOYED:
+        # Cloud Logging only links logs to a trace when the value is the full resource path.
+        ctx["logging.googleapis.com/trace"] = f"projects/{GCP_ENV_DATA.GCP_PROJECT}/traces/{trace_value}"
     structlog.contextvars.bind_contextvars(**ctx)
 
     start = time.perf_counter()

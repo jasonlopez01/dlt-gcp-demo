@@ -47,8 +47,9 @@ def configure_logging(log_level: str, app_env: str) -> None:
     else:
         # add_logger_name requires a stdlib-backed logger — only valid with LoggerFactory, not PrintLoggerFactory
         shared_processors.insert(1, structlog.stdlib.add_logger_name)
-        # GCP Cloud Logging parses 'severity' for log level — rename before rendering
-        shared_processors.append(_rename_level_to_severity)
+        # GCP Cloud Logging reads specific keys: 'severity' (level), 'time' (timestamp) and
+        # 'message' (the Logs Explorer summary line) — map structlog's fields before rendering.
+        shared_processors.append(_rename_for_gcp)
         renderer = structlog.processors.JSONRenderer()
         structlog.configure(
             processors=list(shared_processors) + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
@@ -80,8 +81,17 @@ def get_logger(name: str | None = None) -> structlog.BoundLogger:
     return structlog.get_logger(name)
 
 
-def _rename_level_to_severity(
+def _rename_for_gcp(
     logger: object, method: str, event_dict: structlog.types.EventDict
 ) -> structlog.types.EventDict:
+    """Map structlog's fields to the keys Cloud Logging reads: severity, time, and message.
+
+    Cloud Logging promotes 'severity' to the entry level, 'time' to the entry timestamp, and shows
+    'message' as the Logs Explorer summary line (otherwise it renders the whole JSON payload).
+    """
     event_dict["severity"] = event_dict.pop("level", method).upper()
+    if "timestamp" in event_dict:
+        event_dict["time"] = event_dict.pop("timestamp")
+    if "event" in event_dict:
+        event_dict["message"] = event_dict.pop("event")
     return event_dict

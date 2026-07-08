@@ -156,7 +156,9 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
     # Fail the run if any load job failed. dlt defaults raise_on_failed_jobs=True (so this is
     # usually redundant), but the explicit check guards against that config being disabled.
     load_info.raise_on_failed_jobs()
-    logger.info(load_info)
+    # Concise string message (GCP's 'message' must be a string, not the LoadInfo object); the full
+    # LoadInfo detail is persisted to the _load_info audit table below.
+    logger.info("load completed", load_ids=load_info.loads_ids)
     # Capture row counts now, before the follow-up audit run overwrites the trace.
     row_counts = dict(pipeline.last_trace.last_normalize_info.row_counts)
 

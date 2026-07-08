@@ -96,7 +96,7 @@ source "${DEPLOY_CONFIG_FILE}"
 SERVICE_URL="$(gcloud run services describe "${GCR_SERVICE_NAME}" \
     --project="${GCP_PROJECT}" \
     --region="${GCP_REGION}" \
-    --format="value(status.url)")"
+    --format="value(status.url)" 2>/dev/null || true)"
 
 if [[ -z "${SERVICE_URL}" ]]; then
     echo "Error: could not resolve URL for service '${GCR_SERVICE_NAME}' (is it deployed?)."
