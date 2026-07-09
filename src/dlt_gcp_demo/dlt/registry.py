@@ -23,6 +23,11 @@ from dlt_gcp_demo.dlt.base import (
     resolve_destination,
     resolve_staging,
 )
+from dlt_gcp_demo.dlt.demo_api import (
+    demo_api_flaky_pipeline,
+    demo_api_limited_pipeline,
+    demo_api_pipeline,
+)
 from dlt_gcp_demo.dlt.marketstack import stocks_pipeline, tickers_pipeline
 from dlt_gcp_demo.dlt.rest_api_pokemon import pokemon_pipeline
 from dlt_gcp_demo.dlt.shopify import shopify_pipeline
@@ -75,6 +80,9 @@ REGISTRY: dict[str, PipelineSpec] = {
         stocks_pipeline,
         tickers_pipeline,
         shopify_pipeline,
+        demo_api_pipeline,
+        demo_api_flaky_pipeline,
+        demo_api_limited_pipeline,
     ]
 }
 

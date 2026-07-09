@@ -72,6 +72,12 @@ class AppConfigModel(BaseSettings):
         default=None, description="Shopify store domain, e.g. 'my-dev-store.myshopify.com'."
     )
 
+    # demo-data-api (IAM-protected Cloud Run service; ingested via a service-account ID token).
+    # Doubles as the token audience. Local runs impersonate BIGQUERY_SERVICE_ACCOUNT; deployed uses ADC.
+    DEMO_API_BASE_URL: str | None = Field(
+        default=None, description="Base URL of the deployed demo-data-api Cloud Run service (also the token audience)."
+    )
+
     # Secret references — the Secret Manager secret *id* (not the value), resolved at runtime.
     MARKETSTACK_API_KEY_SECRET: str | None = Field(
         default=None, description="GCP Secret Manager secret id holding the Marketstack API access key."
