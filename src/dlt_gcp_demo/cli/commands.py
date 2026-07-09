@@ -11,6 +11,7 @@ from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
     NotBackfillableError,
+    ResourceRunError,
     UnknownPipelineError,
     UnknownResourceError,
     get_spec,
@@ -88,6 +89,11 @@ def run(
         raise typer.Exit(code=1)
     except UnknownResourceError as exc:
         logger.error("unknown resource", pipeline=name, unknown=exc.unknown)
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    except ResourceRunError as exc:
+        # Isolated run: some resources loaded, some failed — a real (partial) run failure.
+        logger.error("resource run failure", pipeline=name, failures=exc.failures)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     _render_run_result(result)

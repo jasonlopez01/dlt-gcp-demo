@@ -15,6 +15,7 @@ from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
     NotBackfillableError,
+    ResourceRunError,
     UnknownPipelineError,
     UnknownResourceError,
     list_pipelines,
@@ -73,5 +74,8 @@ def create_run(
         raise HTTPException(status_code=404, detail=f"Unknown pipeline '{exc.name}'. Available: {exc.available}")
     except (NotBackfillableError, UnknownResourceError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except ResourceRunError as exc:
+        # Isolated run: some resources loaded, some failed — a server-side (partial) run failure.
+        raise HTTPException(status_code=500, detail=str(exc))
     # A load/validation error (e.g. a ValueError from validate_fn) is a server-side failure, not a
     # bad request — let it propagate to a 500 rather than mislabeling it 422.

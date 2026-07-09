@@ -169,6 +169,7 @@ demo_api_pipeline = PipelineSpec(
     refresh=None,  # incremental: preserve the updated_at cursor + existing rows across runs
     lookback_days=1,  # re-scan the last day each run for late updates
     grain="hour",  # timestamp cursor; backfillable via --start (mapped to updated_since)
+    isolate_resources=True,  # users/orders/products are independent — one failing shouldn't block the rest
 )
 
 

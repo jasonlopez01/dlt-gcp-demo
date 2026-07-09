@@ -78,6 +78,26 @@ def _build_source(spec: PipelineSpec, params: RunParams) -> object:
     return source
 
 
+def _selected_resource_names(spec: PipelineSpec, params: RunParams) -> list[str]:
+    """Names of the resources that would actually run (respects any --resource narrowing)."""
+    return list(_build_source(spec, params).selected_resources.keys())
+
+
+def _row_counts(pipeline: dlt.Pipeline) -> dict[str, int]:
+    """Rows loaded per table in the most recent run (must be read before the audit run overwrites the trace)."""
+    return dict(pipeline.last_trace.last_normalize_info.row_counts)
+
+
+def _load_audit(pipeline: dlt.Pipeline, load_info: object, audit_file_format: str | None) -> None:
+    """Append the run's LoadInfo to the append-only _load_info audit table."""
+    pipeline.run(
+        dlt.resource([load_info], name="_load_info", max_table_nesting=0),
+        refresh=None,
+        write_disposition="append",
+        loader_file_format=audit_file_format,
+    )
+
+
 # Register new pipelines by importing above and adding to list below
 REGISTRY: dict[str, PipelineSpec] = {
     spec.name: spec
@@ -120,6 +140,15 @@ class UnknownResourceError(ValueError):
         self.unknown = unknown
         self.available = available
         super().__init__(f"Pipeline {name!r} has no resource(s) {unknown}. Available: {available}")
+
+
+class ResourceRunError(RuntimeError):
+    """Raised after an isolated-resource run when one or more resources failed (the rest still loaded)."""
+
+    def __init__(self, name: str, failures: dict[str, str]) -> None:
+        self.name = name
+        self.failures = failures
+        super().__init__(f"Pipeline {name!r}: resource(s) failed while others loaded — {failures}")
 
 
 def list_pipelines() -> list[PipelineSpec]:
@@ -177,45 +206,65 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
     audit_file_format = "jsonl" if staging else None
 
     started = time.perf_counter()
-    # refresh is applied to the data load only (not the pipeline), so the follow-up audit
+    # NOTE: refresh is applied to the data load only (not the pipeline), so the follow-up audit
     # runs (refresh=None) don't inherit it — dlt resolves `refresh or self.refresh`, and a
     # pipeline-level refresh would drop the append-only _load_info/_load_validation tables.
-    load_info = _run_with_retry(
-        pipeline,
-        lambda: _build_source(spec, params),
-        refresh=spec.refresh,
-        loader_file_format=loader_file_format,
-    )
-    # Fail the run if any load job failed. dlt defaults raise_on_failed_jobs=True (so this is
-    # usually redundant), but the explicit check guards against that config being disabled.
-    load_info.raise_on_failed_jobs()
-    # Concise string message (GCP's 'message' must be a string, not the LoadInfo object); the full
-    # LoadInfo detail is persisted to the _load_info audit table below.
-    logger.info("load completed", load_ids=load_info.loads_ids)
-    # Capture row counts now, before the follow-up audit run overwrites the trace.
-    row_counts = dict(pipeline.last_trace.last_normalize_info.row_counts)
+    # raise_on_failed_jobs() is defensive (dlt defaults it True), guarding against that being disabled.
+    row_counts: dict[str, int] = {}
+    load_ids: list[str] = []
+    failures: dict[str, str] = {}
 
-    # Persist run metadata (audit table), preserved across runs.
-    pipeline.run(
-        dlt.resource([load_info], name="_load_info", max_table_nesting=0),
-        refresh=None,
-        write_disposition="append",
-        loader_file_format=audit_file_format,
-    )
+    if spec.isolate_resources:
+        # Run each resource as its own load package so one failure doesn't block the others (they
+        # have independent tables/state). Healthy resources still load; the run is reported failed
+        # at the end if any resource failed.
+        for rname in _selected_resource_names(spec, params):
+            try:
+                info = _run_with_retry(
+                    pipeline,
+                    lambda rn=rname: _build_source(spec, params).with_resources(rn),
+                    refresh=spec.refresh,
+                    loader_file_format=loader_file_format,
+                )
+                info.raise_on_failed_jobs()
+                row_counts.update(_row_counts(pipeline))  # capture before the audit run overwrites the trace
+                load_ids += list(info.loads_ids)
+                _load_audit(pipeline, info, audit_file_format)
+                logger.info("resource loaded", resource=rname, load_ids=info.loads_ids)
+            except Exception as exc:
+                failures[rname] = str(exc)
+                logger.error("resource failed", resource=rname, error=str(exc))
+    else:
+        load_info = _run_with_retry(
+            pipeline,
+            lambda: _build_source(spec, params),
+            refresh=spec.refresh,
+            loader_file_format=loader_file_format,
+        )
+        load_info.raise_on_failed_jobs()
+        logger.info("load completed", load_ids=load_info.loads_ids)
+        row_counts = _row_counts(pipeline)  # before the audit run overwrites the trace
+        load_ids = list(load_info.loads_ids)
+        _load_audit(pipeline, load_info, audit_file_format)
 
+    # Validation only makes sense on a fully-successful load.
     validation_passed: bool | None = None
-    if spec.validate_fn and row_limit:
+    if not failures and spec.validate_fn and row_limit:
         logger.info("row_limit=%s active; skipping validation for %s", row_limit, spec.name)
-    elif spec.validate_fn:
+    elif not failures and spec.validate_fn:
         spec.validate_fn(pipeline)  # raises on failure
         validation_passed = True
+
+    if failures:
+        # The healthy resources loaded above; still surface the run as failed so schedules/operators see it.
+        raise ResourceRunError(spec.name, failures)
 
     return PipelineRunResult(
         pipeline_name=spec.name,
         dataset=dataset_name(spec.name),
         row_limit=row_limit,
         row_counts=row_counts,
-        load_ids=load_info.loads_ids,
+        load_ids=load_ids,
         validation_passed=validation_passed,
         duration_sec=time.perf_counter() - started,
         window_start=params.window.start if params.window else None,

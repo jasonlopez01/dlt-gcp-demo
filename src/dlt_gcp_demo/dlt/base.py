@@ -157,6 +157,11 @@ class PipelineSpec(BaseModel):
     pipeline_name: str = Field(description="dlt pipeline name.")
     db_name: str = Field(description="Local DuckDB filename (ignored for BigQuery).")
     refresh: str | None = Field(default="drop_resources", description="dlt refresh mode for the run.")
+    isolate_resources: bool = Field(
+        default=False,
+        description="Run each resource as its own load package so one resource's failure doesn't block "
+        "the others (only for pipelines with independent resources; loses cross-resource atomicity).",
+    )
     grain: Grain | None = Field(
         default=None,
         description="Cursor cadence for incremental pipelines (day/hour). Non-None means the pipeline "
