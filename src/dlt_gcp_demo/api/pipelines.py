@@ -7,7 +7,7 @@ compare cost/efficiency against Cloud Run *Jobs*. The deployment is IAM-gated wi
 concurrency=1 (one run per instance) and the 60-minute max request timeout.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
@@ -16,6 +16,7 @@ from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
     NotBackfillableError,
     UnknownPipelineError,
+    UnknownResourceError,
     list_pipelines,
     run_pipeline,
 )
@@ -45,6 +46,7 @@ def create_run(
     full: bool = False,
     start: str | None = None,
     end: str | None = None,
+    resource: list[str] | None = Query(default=None),
 ) -> PipelineRunResult:
     """Run a pipeline synchronously and return its result.
 
@@ -58,16 +60,18 @@ def create_run(
     timestamp to include that day.
     """
     limit = None if full else (row_limit if row_limit is not None else APP_CONFIG.PIPELINE_ROW_LIMIT)
-    logger.info("api pipeline run requested", pipeline=name, row_limit=limit, start=start, end=end)
+    logger.info("api pipeline run requested", pipeline=name, row_limit=limit, start=start, end=end, resource=resource)
     try:
         window = parse_window(start, end)  # ValueError on a malformed/invalid window -> bad request
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     try:
-        return run_pipeline(name, RunParams(row_limit=limit, window=window))
+        return run_pipeline(
+            name, RunParams(row_limit=limit, window=window, resources=tuple(resource) if resource else None)
+        )
     except UnknownPipelineError as exc:
         raise HTTPException(status_code=404, detail=f"Unknown pipeline '{exc.name}'. Available: {exc.available}")
-    except NotBackfillableError as exc:
+    except (NotBackfillableError, UnknownResourceError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     # A load/validation error (e.g. a ValueError from validate_fn) is a server-side failure, not a
     # bad request — let it propagate to a 500 rather than mislabeling it 422.

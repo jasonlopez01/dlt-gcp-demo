@@ -9,8 +9,9 @@ Three pipelines:
 - `demo_api` — users/orders/products, incremental by `updated_at` (merge on `id`). The real
   GCP→GCP ingestion demo. The API filters by `updated_since` (a lower bound only; no upper bound, so
   `LoadWindow.end` isn't enforced server-side) and paginates by `limit`/`offset`.
-- `demo_api_flaky` — hits `/flaky` (501 ~50%) with request-level retry+backoff; validates that the
-  full requested batch still lands. Stress-tests transient producer errors.
+- `demo_api_flaky` — hits `/flaky` (501 ~50%) with request-level retry+backoff, appending 100 rows
+  per run and validating the latest load landed all 100. Over N runs the table holds 100*N rows —
+  the eventual-consistency-under-flakiness invariant. Stress-tests transient producer errors.
 - `demo_api_limited` — hits `/limited` (10 rows/page, 429 + Retry-After), paginating and honoring the
   rate limit; validates the full requested count lands. Stress-tests rate-limited producers.
 """
@@ -191,8 +192,10 @@ def _post_flaky(resource: str, rows: int) -> list[dict]:
     return []  # unreachable (reraise=True), keeps type checkers happy
 
 
-@dlt.resource(name=f"flaky_{FLAKY_RESOURCE}", write_disposition="replace")
+@dlt.resource(name=f"flaky_{FLAKY_RESOURCE}", write_disposition="append")
 def flaky_resource(row_limit: int | None = None) -> Iterator[dict]:
+    # append (not replace): each run accumulates, so N runs against the 50%-failing endpoint should
+    # land exactly FLAKY_REQUEST_ROWS * N rows — the eventual-consistency-under-flakiness invariant.
     count = 0
     for row in _post_flaky(FLAKY_RESOURCE, FLAKY_REQUEST_ROWS):
         yield row
@@ -207,7 +210,7 @@ def demo_api_flaky_source(row_limit: int | None = None):
 
 
 def _validate_count(pipeline: dlt.Pipeline, table: str, expected: int) -> None:
-    """Assert the table loaded exactly `expected` rows this run (the per-run request contract)."""
+    """Assert the table holds exactly `expected` rows (the per-run request contract, for replace loads)."""
     with pipeline.sql_client() as client:
         qualified = client.make_qualified_table_name(table)
         actual = client.execute_sql(f"SELECT count(*) FROM {qualified}")[0][0]
@@ -216,17 +219,33 @@ def _validate_count(pipeline: dlt.Pipeline, table: str, expected: int) -> None:
     logger.info("count check passed", table=table, expected=expected, actual=actual)
 
 
+def _validate_latest_load(pipeline: dlt.Pipeline, table: str, expected: int) -> None:
+    """Assert the most recent load added exactly `expected` rows (per-run contract, for append loads).
+
+    dlt stamps every row with `_dlt_load_id`; checking only the latest one validates this run's
+    contribution regardless of how much has accumulated. Holds every run => N runs total expected*N.
+    """
+    with pipeline.sql_client() as client:
+        q = client.make_qualified_table_name(table)
+        actual = client.execute_sql(
+            f"SELECT count(*) FROM {q} WHERE _dlt_load_id = (SELECT max(_dlt_load_id) FROM {q})"
+        )[0][0]
+    if actual != expected:
+        raise ValueError(f"{table}: latest load expected {expected} rows, got {actual}")
+    logger.info("count check passed", table=table, expected=expected, actual=actual, scope="latest-load")
+
+
 def _validate_flaky(pipeline: dlt.Pipeline) -> None:
-    _validate_count(pipeline, f"flaky_{FLAKY_RESOURCE}", FLAKY_REQUEST_ROWS)
+    _validate_latest_load(pipeline, f"flaky_{FLAKY_RESOURCE}", FLAKY_REQUEST_ROWS)
 
 
 demo_api_flaky_pipeline = PipelineSpec(
     name="demo_api_flaky",
-    description="Stress test: demo-data-api /flaky (501 ~50%) with request-level retry + backoff",
+    description="Stress test: demo-data-api /flaky (501 ~50%) with retry+backoff; appends 100 rows/run",
     source=lambda p: demo_api_flaky_source(row_limit=p.row_limit),
     pipeline_name="demo_api_flaky",
     db_name="demo_api_flaky.duckdb",
-    refresh="drop_resources",  # fresh sample each run
+    refresh=None,  # append: accumulate across runs (100*N rows after N runs); don't drop the table
     validate_fn=_validate_flaky,
 )
 

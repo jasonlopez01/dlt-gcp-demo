@@ -118,6 +118,21 @@ def test_api_backfill_on_reference_pipeline_returns_422():
     assert "not backfillable" in response.json()["detail"].lower()
 
 
+# ── --resource selection: unknown resource is rejected before the load (no network) ──
+
+
+def test_cli_unknown_resource_rejected():
+    result = runner.invoke(cli_app, ["run", "demo_api", "--resource", "bogus"])
+    assert result.exit_code != 0
+    assert "no resource" in result.output.lower()
+
+
+def test_api_unknown_resource_returns_422():
+    response = client.post("/api/pipelines/demo_api/runs", params={"resource": "bogus"})
+    assert response.status_code == 422
+    assert "no resource" in response.json()["detail"].lower()
+
+
 ########################################################
 # Test the crux: a backfill over OLD data must not regress a newer stored cursor.
 # The sources seed max_date/max_updated from the existing cursor and only advance via max(...),

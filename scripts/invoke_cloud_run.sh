@@ -62,6 +62,7 @@ case "${1:-}" in
                 --row-limit) QUERY_PARAMS+=("row_limit=${2:?--row-limit needs a value}"); shift 2 ;;
                 --start) QUERY_PARAMS+=("start=${2:?--start needs a value}"); shift 2 ;;
                 --end) QUERY_PARAMS+=("end=${2:?--end needs a value}"); shift 2 ;;
+                --resource) QUERY_PARAMS+=("resource=${2:?--resource needs a value}"); shift 2 ;;
                 *) echo "Error: unknown run flag '$1'."; exit 1 ;;
             esac
         done

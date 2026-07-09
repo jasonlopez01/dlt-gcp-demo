@@ -12,6 +12,7 @@ from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
     NotBackfillableError,
     UnknownPipelineError,
+    UnknownResourceError,
     get_spec,
     list_pipelines,
     run_pipeline,
@@ -53,11 +54,15 @@ def run(
         help="Backfill window end (default: now). A date is midnight UTC — an exclusive instant, so "
         "for hour-grain pipelines (e.g. shopify) pass a timestamp to include that day.",
     ),
+    resource: list[str] | None = typer.Option(
+        None, "--resource", help="Run only this resource (repeatable). Default: all of the pipeline's resources."
+    ),
 ) -> None:
     """Run a registered dlt pipeline by name.
 
     With no --start/--end the pipeline runs incrementally (cursor-driven). Passing a window
-    backfills exactly that range; reference/forecast pipelines reject it.
+    backfills exactly that range; reference/forecast pipelines reject it. --resource narrows the run
+    to a subset of the pipeline's resources (e.g. re-run just one that failed).
     """
     limit = None if full else (row_limit if row_limit is not None else APP_CONFIG.PIPELINE_ROW_LIMIT)
     # Parse the window first: a bad --start/--end is a request error, distinct from a run failure.
@@ -70,13 +75,19 @@ def run(
     # Run errors are handled by type; a load/validation failure (e.g. a ValueError from validate_fn)
     # is left to propagate as a real failure rather than being mislabeled an invalid request.
     try:
-        result = run_pipeline(name, RunParams(row_limit=limit, window=window))
+        result = run_pipeline(
+            name, RunParams(row_limit=limit, window=window, resources=tuple(resource) if resource else None)
+        )
     except UnknownPipelineError as exc:
         logger.error("unknown pipeline", pipeline=name)
         console.print(f"[red]Unknown pipeline '{name}'.[/red] Available: {exc.available}")
         raise typer.Exit(code=1)
     except NotBackfillableError as exc:
         logger.error("pipeline not backfillable", pipeline=name)
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    except UnknownResourceError as exc:
+        logger.error("unknown resource", pipeline=name, unknown=exc.unknown)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     _render_run_result(result)

@@ -70,6 +70,14 @@ def _run_with_retry(pipeline: dlt.Pipeline, build_source: Callable[[], object], 
             return pipeline.run(build_source(), **run_kwargs)
 
 
+def _build_source(spec: PipelineSpec, params: RunParams) -> object:
+    """Build the pipeline's source for this run, narrowing to `params.resources` when requested."""
+    source = spec.source(params)
+    if params.resources:
+        return source.with_resources(*params.resources)
+    return source
+
+
 # Register new pipelines by importing above and adding to list below
 REGISTRY: dict[str, PipelineSpec] = {
     spec.name: spec
@@ -104,6 +112,16 @@ class NotBackfillableError(ValueError):
         super().__init__(f"Pipeline {name!r} is not backfillable (reference/forecast data); omit --start/--end.")
 
 
+class UnknownResourceError(ValueError):
+    """Raised when a requested resource is not one of the pipeline's resources; carries the options."""
+
+    def __init__(self, name: str, unknown: list[str], available: list[str]) -> None:
+        self.name = name
+        self.unknown = unknown
+        self.available = available
+        super().__init__(f"Pipeline {name!r} has no resource(s) {unknown}. Available: {available}")
+
+
 def list_pipelines() -> list[PipelineSpec]:
     """Return all registered pipelines."""
     return list(REGISTRY.values())
@@ -126,6 +144,13 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
     spec = get_spec(name)
     if params.window and spec.grain is None:
         raise NotBackfillableError(name)
+    if params.resources:
+        # Building the source just constructs the resources (no extraction), so it's safe to
+        # introspect the available names up front for a friendly error before the load runs.
+        available = list(spec.source(params).resources.keys())
+        unknown = [r for r in params.resources if r not in available]
+        if unknown:
+            raise UnknownResourceError(name, unknown, sorted(available))
     row_limit = params.row_limit
 
     # SEAM: a concurrency guard (reject overlapping runs of the same pipeline) will wrap this
@@ -157,7 +182,7 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
     # pipeline-level refresh would drop the append-only _load_info/_load_validation tables.
     load_info = _run_with_retry(
         pipeline,
-        lambda: spec.source(params),
+        lambda: _build_source(spec, params),
         refresh=spec.refresh,
         loader_file_format=loader_file_format,
     )

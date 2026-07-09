@@ -94,3 +94,12 @@ def test_validate_count_passes_on_exact_match():
 def test_validate_count_raises_on_mismatch():
     with pytest.raises(ValueError, match="expected 5 rows, loaded 3"):
         demo_api._validate_count(_fake_pipeline(3), "flaky_users", 5)
+
+
+def test_validate_latest_load_passes_on_exact_match():
+    demo_api._validate_latest_load(_fake_pipeline(100), "flaky_users", 100)  # no raise
+
+
+def test_validate_latest_load_raises_on_mismatch():
+    with pytest.raises(ValueError, match="latest load expected 100 rows, got 97"):
+        demo_api._validate_latest_load(_fake_pipeline(97), "flaky_users", 100)

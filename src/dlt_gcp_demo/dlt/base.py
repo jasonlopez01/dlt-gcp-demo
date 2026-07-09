@@ -57,6 +57,7 @@ class RunParams:
 
     row_limit: int | None = None
     window: LoadWindow | None = None
+    resources: tuple[str, ...] | None = None  # run only these resources of the pipeline (None = all)
 
 
 def parse_datetime(value: str) -> datetime:
