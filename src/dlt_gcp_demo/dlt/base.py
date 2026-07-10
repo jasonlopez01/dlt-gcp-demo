@@ -142,8 +142,13 @@ class PipelineRunResult(BaseModel):
 
 # A pipeline's source factory: builds its dlt source for a given run's params (row_limit + window).
 SourceFn = Callable[["RunParams"], object]
-# A pipeline's optional post-load validation: raises on failure (e.g. row-count mismatch).
+# Post-load validation: receives the pipeline after the load, so it can query the destination and/or
+# write audit tables (e.g. reconcile row counts against a source-of-truth). Raises on failure.
 ValidateFn = Callable[[dlt.Pipeline], None]
+# Pre-load gate: receives the normalized row counts (table -> rows for this batch) and raises to
+# reject the batch, so bad data is dropped before it reaches the destination. Must be resource-agnostic
+# when used with isolate_resources (it runs per resource, seeing only that resource's counts).
+GateFn = Callable[[dict[str, int]], None]
 
 
 class PipelineSpec(BaseModel):
@@ -179,8 +184,15 @@ class PipelineSpec(BaseModel):
         "efficient; use jsonl for pipelines with json/nested columns, which BigQuery can't load "
         "from parquet). Ignored without staging.",
     )
+    gate_fn: GateFn | None = Field(
+        default=None,
+        description="Optional pre-load gate on the normalized row counts; raises to reject the batch "
+        "before it loads (bad data never lands). Skipped when row_limit caps the data.",
+    )
     validate_fn: ValidateFn | None = Field(
-        default=None, description="Optional post-load validation; raises on failure."
+        default=None,
+        description="Optional post-load validation; receives the pipeline to query the destination / "
+        "write audit tables, and raises on failure. Skipped when row_limit caps the data.",
     )
 
 

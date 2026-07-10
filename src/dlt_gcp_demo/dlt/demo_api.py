@@ -10,10 +10,12 @@ Three pipelines:
   GCP→GCP ingestion demo. The API filters by `updated_since` (a lower bound only; no upper bound, so
   `LoadWindow.end` isn't enforced server-side) and paginates by `limit`/`offset`.
 - `demo_api_flaky` — hits `/flaky` (501 ~50%) with request-level retry+backoff, appending 100 rows
-  per run and validating the latest load landed all 100. Over N runs the table holds 100*N rows —
-  the eventual-consistency-under-flakiness invariant. Stress-tests transient producer errors.
+  per run behind a pre-load gate (exactly 100 must normalize or the batch is rejected). Over N
+  successful runs the table holds 100*N rows — eventual consistency under flakiness. Stress-tests
+  transient producer errors.
 - `demo_api_limited` — hits `/limited` (10 rows/page, 429 + Retry-After), paginating and honoring the
-  rate limit; validates the full requested count lands. Stress-tests rate-limited producers.
+  rate limit; a pre-load gate requires the full requested count before loading. Stress-tests
+  rate-limited producers.
 """
 
 import math
@@ -210,34 +212,20 @@ def demo_api_flaky_source(row_limit: int | None = None):
     yield flaky_resource(row_limit=row_limit)
 
 
-def _validate_count(pipeline: dlt.Pipeline, table: str, expected: int) -> None:
-    """Assert the table holds exactly `expected` rows (the per-run request contract, for replace loads)."""
-    with pipeline.sql_client() as client:
-        qualified = client.make_qualified_table_name(table)
-        actual = client.execute_sql(f"SELECT count(*) FROM {qualified}")[0][0]
+def _expect_rows(row_counts: dict[str, int], table: str, expected: int) -> None:
+    """Pre-load gate: the batch about to load must contain exactly `expected` rows for `table`.
+
+    Runs on the normalized row counts before the load, so a short/over batch is rejected and never
+    reaches the destination.
+    """
+    actual = row_counts.get(table, 0)
     if actual != expected:
-        raise ValueError(f"{table}: expected {expected} rows, loaded {actual}")
+        raise ValueError(f"{table}: expected {expected} rows this load, got {actual}")
     logger.info("count check passed", table=table, expected=expected, actual=actual)
 
 
-def _validate_latest_load(pipeline: dlt.Pipeline, table: str, expected: int) -> None:
-    """Assert the most recent load added exactly `expected` rows (per-run contract, for append loads).
-
-    dlt stamps every row with `_dlt_load_id`; checking only the latest one validates this run's
-    contribution regardless of how much has accumulated. Holds every run => N runs total expected*N.
-    """
-    with pipeline.sql_client() as client:
-        q = client.make_qualified_table_name(table)
-        actual = client.execute_sql(
-            f"SELECT count(*) FROM {q} WHERE _dlt_load_id = (SELECT max(_dlt_load_id) FROM {q})"
-        )[0][0]
-    if actual != expected:
-        raise ValueError(f"{table}: latest load expected {expected} rows, got {actual}")
-    logger.info("count check passed", table=table, expected=expected, actual=actual, scope="latest-load")
-
-
-def _validate_flaky(pipeline: dlt.Pipeline) -> None:
-    _validate_latest_load(pipeline, f"flaky_{FLAKY_RESOURCE}", FLAKY_REQUEST_ROWS)
+def _validate_flaky(row_counts: dict[str, int]) -> None:
+    _expect_rows(row_counts, f"flaky_{FLAKY_RESOURCE}", FLAKY_REQUEST_ROWS)
 
 
 demo_api_flaky_pipeline = PipelineSpec(
@@ -247,7 +235,7 @@ demo_api_flaky_pipeline = PipelineSpec(
     pipeline_name="demo_api_flaky",
     db_name="demo_api_flaky.duckdb",
     refresh=None,  # append: accumulate across runs (100*N rows after N runs); don't drop the table
-    validate_fn=_validate_flaky,
+    gate_fn=_validate_flaky,
 )
 
 
@@ -295,8 +283,8 @@ def demo_api_limited_source(row_limit: int | None = None):
     yield limited_resource(row_limit=row_limit)
 
 
-def _validate_limited(pipeline: dlt.Pipeline) -> None:
-    _validate_count(pipeline, f"limited_{LIMITED_RESOURCE}", LIMITED_REQUEST_ROWS)
+def _validate_limited(row_counts: dict[str, int]) -> None:
+    _expect_rows(row_counts, f"limited_{LIMITED_RESOURCE}", LIMITED_REQUEST_ROWS)
 
 
 demo_api_limited_pipeline = PipelineSpec(
@@ -306,5 +294,5 @@ demo_api_limited_pipeline = PipelineSpec(
     pipeline_name="demo_api_limited",
     db_name="demo_api_limited.duckdb",
     refresh="drop_resources",  # fresh sample each run
-    validate_fn=_validate_limited,
+    gate_fn=_validate_limited,
 )
