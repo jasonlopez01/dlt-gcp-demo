@@ -30,6 +30,15 @@ logger = get_logger(__name__)
 LOCK_TTL_SECONDS = 2 * 60 * 60  # break locks older than this (crashed runs)
 
 
+def _lock_id(name: str) -> str:
+    """Lock key: pipeline + environment, mirroring the env-suffixed dataset the run writes to.
+
+    Environments can share a staging bucket (prod currently reuses stage's), but their runs write
+    to different datasets and share no dlt state, so they must not contend on one lock.
+    """
+    return f"{name}_{APP_CONFIG.APP_ENV}"
+
+
 class ConcurrentRunError(RuntimeError):
     """Raised when another run of the same pipeline currently holds the lock."""
 
@@ -69,7 +78,8 @@ def _lock_blob(name: str):
     bucket_url = APP_CONFIG.BIGQUERY_STAGING_BUCKET.removeprefix("gs://")
     bucket_name, _, prefix = bucket_url.partition("/")
     client = storage.Client(credentials=_storage_credentials(), project=APP_CONFIG.BIGQUERY_PROJECT or None)
-    path = f"{prefix.rstrip('/')}/_locks/{name}.lock" if prefix else f"_locks/{name}.lock"
+    lock_file = f"_locks/{_lock_id(name)}.lock"
+    path = f"{prefix.rstrip('/')}/{lock_file}" if prefix else lock_file
     return client.bucket(bucket_name).blob(path)
 
 
@@ -120,7 +130,7 @@ def _break_stale_gcs_lock(blob) -> bool:
 def _local_lock(name: str) -> Iterator[None]:
     locks_dir = os.path.join(APP_CONFIG.LOCAL_PIPELINES_DIR, ".locks")
     os.makedirs(locks_dir, exist_ok=True)
-    path = os.path.join(locks_dir, f"{name}.lock")
+    path = os.path.join(locks_dir, f"{_lock_id(name)}.lock")
     for attempt in ("first", "after_break"):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # atomic create-if-absent
