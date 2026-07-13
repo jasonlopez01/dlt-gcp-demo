@@ -81,9 +81,7 @@ def get_logger(name: str | None = None) -> structlog.BoundLogger:
     return structlog.get_logger(name)
 
 
-def _rename_for_gcp(
-    logger: object, method: str, event_dict: structlog.types.EventDict
-) -> structlog.types.EventDict:
+def _rename_for_gcp(logger: object, method: str, event_dict: structlog.types.EventDict) -> structlog.types.EventDict:
     """Map structlog's fields to the keys Cloud Logging reads: severity, time, and message.
 
     Cloud Logging promotes 'severity' to the entry level, 'time' to the entry timestamp, and shows

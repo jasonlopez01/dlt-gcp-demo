@@ -2,36 +2,32 @@
 
 The demo-data-api is another Cloud Run service behind IAM. We authenticate service-to-service with a
 Google-signed OIDC identity token (audience = the service URL) minted by
-`utils.gcp_auth.get_identity_token` — impersonating a service account locally, ADC when deployed. The
+`utils.gcp_auth.get_identity_token`, impersonating a service account locally, ADC when deployed. The
 caller's identity needs `roles/run.invoker` on the service.
 
 Three pipelines:
 - `demo_api` — users/orders/products, incremental by `updated_at` (merge on `id`). The real
   GCP→GCP ingestion demo. The API filters by `updated_since` (a lower bound only; no upper bound, so
-  `LoadWindow.end` isn't enforced server-side) and paginates by `limit`/`offset`.
-- `demo_api_flaky` — hits `/flaky` (501 ~50%) with request-level retry+backoff, appending 100 rows
-  per run behind a pre-load gate (exactly 100 must normalize or the batch is rejected). Over N
-  successful runs the table holds 100*N rows — eventual consistency under flakiness. Stress-tests
-  transient producer errors.
-- `demo_api_limited` — hits `/limited` (10 rows/page, 429 + Retry-After), paginating and honoring the
-  rate limit; a pre-load gate requires the full requested count before loading. Stress-tests
-  rate-limited producers.
+  a backfill window's `end` isn't enforced server-side) and paginates by `limit`/`offset`.
+- `demo_api_flaky` — hits `/flaky` (501 ~50%) through the shared client's 5xx retry+backoff,
+  appending 100 rows per run; post-load validation asserts exactly 100 rows normalized. Over N
+  successful runs the table holds 100*N rows — eventual consistency under flakiness.
+- `demo_api_limited` — hits `/limited` (10 rows/page, 429 + Retry-After), paginating while the
+  shared client honors the rate limit; post-load validation asserts the full requested count.
 """
 
 import math
-import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 
 import dlt
-import requests
 from dlt.common.exceptions import TerminalValueError
-from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.gcp_env import GCP_ENV_DATA
 from dlt_gcp_demo.config.logging_config import get_logger
-from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, parse_datetime, resolve_load_window
+from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, incremental_rows, parse_datetime
+from dlt_gcp_demo.dlt.http_client import request_json
 from dlt_gcp_demo.utils.gcp_auth.service_account import get_identity_token
 
 logger = get_logger(__name__)
@@ -39,15 +35,15 @@ logger = get_logger(__name__)
 API_PREFIX = "/api/v1"
 PAGE_LIMIT = 1000  # max the list endpoints allow
 INITIAL_SINCE = "2020-01-01T00:00:00Z"  # cursor start on the first incremental run
+LOOKBACK_DAYS = 1  # re-scan the last day each run for late updates
 
-# Stress-test knobs (fixed request sizes so the validate_fns can assert an exact per-run count).
+# Stress-test knobs (fixed request sizes so the validations can assert an exact per-run count).
 FLAKY_RESOURCE = "users"
 FLAKY_REQUEST_ROWS = 100
 MAX_FLAKY_RETRIES = 8  # 50% failure => P(all fail) ~ 0.4%
 LIMITED_RESOURCE = "users"
 LIMITED_REQUEST_ROWS = 50  # /limited serves 10 rows/page @ 1 req/5s => ~5 pages, ~25s
 LIMITED_ROWS_PER_PAGE = 10
-DEFAULT_RETRY_AFTER = 5  # seconds, if the 429 response omits Retry-After
 
 
 # ── auth + HTTP ──
@@ -76,223 +72,158 @@ def _url(path: str) -> str:
     return f"{_base_url()}{API_PREFIX}{path}"
 
 
-def _is_retryable_status(exc: BaseException) -> bool:
-    """Retry transient producer failures: 5xx (the /flaky endpoint returns 501)."""
-    return (
-        isinstance(exc, requests.HTTPError)
-        and exc.response is not None
-        and exc.response.status_code >= 500
-    )
-
-
 # ── demo_api: users/orders/products (incremental by updated_at) ──
 
 
-def _incremental(resource: str, row_limit: int | None, lookback_days: int, window: LoadWindow | None) -> Iterator[dict]:
-    """Incrementally load a resource: resume from the `updated_at` cursor (via `updated_since`),
-    page through with limit/offset, and yield rows. `merge` on `id` keeps re-fetched rows idempotent.
+def _fetch_since(resource: str, start_dt: datetime, _end_dt: datetime) -> Iterator[dict]:
+    """Page through a list endpoint with limit/offset, filtered by `updated_since` = start.
 
-    The API only supports a lower bound (`updated_since`), so an explicit window's `end` isn't
-    enforced server-side. The cursor is tracked as a UTC datetime and only advances (max-based), so a
-    past-window backfill never regresses it.
+    The API has no upper-bound filter, so the window end isn't enforced server-side (harmless:
+    `merge` on id keeps any extra recent rows idempotent).
     """
-    state = dlt.current.resource_state()
-    last_updated = state.get("last_updated_at")
-    start_dt, _end_dt = resolve_load_window(
-        cursor=parse_datetime(last_updated) if last_updated else None,
-        lookback_days=lookback_days,
-        default_start=parse_datetime(INITIAL_SINCE),
-        default_end=datetime.now(UTC),  # unused downstream: the API has no upper-bound filter
-        window=window,
-    )
     updated_since = start_dt.isoformat()
-
     offset = 0
-    count = 0
-    max_dt = parse_datetime(last_updated) if last_updated else parse_datetime(INITIAL_SINCE)
     while True:
-        rows = _get_records(resource, updated_since, offset)
-        for row in rows:
-            yield row
-            cursor = row.get("updated_at") or row.get("created_at")
-            if cursor:
-                max_dt = max(max_dt, parse_datetime(cursor))
-            count += 1
-            if row_limit and count >= row_limit:
-                state["last_updated_at"] = max_dt.isoformat()
-                return
+        rows = request_json(
+            "GET",
+            _url(f"/{resource}"),
+            params={"limit": PAGE_LIMIT, "offset": offset, "updated_since": updated_since},
+            headers=_auth_headers(),
+        )
+        yield from rows
         if len(rows) < PAGE_LIMIT:
-            break
+            return
         offset += PAGE_LIMIT
-    state["last_updated_at"] = max_dt.isoformat()
 
 
-def _get_records(resource: str, updated_since: str, offset: int) -> list[dict]:
-    resp = requests.get(
-        _url(f"/{resource}"),
-        params={"limit": PAGE_LIMIT, "offset": offset, "updated_since": updated_since},
-        headers=_auth_headers(),
-        timeout=60,
+def _incremental(resource: str, window: LoadWindow | None) -> Iterator[dict]:
+    """Incrementally load a resource: the shared loop resumes from the `updated_at` cursor."""
+    yield from incremental_rows(
+        lambda start, end: _fetch_since(resource, start, end),
+        cursor_from_row=lambda r: r.get("updated_at") or r.get("created_at"),
+        default_start=parse_datetime(INITIAL_SINCE),
+        lookback_days=LOOKBACK_DAYS,
+        window=window,
+        state_key="last_updated_at",
     )
-    resp.raise_for_status()
-    return resp.json()
 
 
 @dlt.resource(name="users", write_disposition="merge", primary_key="id")
-def users(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None) -> Iterator[dict]:
-    yield from _incremental("users", row_limit, lookback_days, window)
+def users(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _incremental("users", window)
 
 
 @dlt.resource(name="orders", write_disposition="merge", primary_key="id")
-def orders(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None) -> Iterator[dict]:
-    yield from _incremental("orders", row_limit, lookback_days, window)
+def orders(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _incremental("orders", window)
 
 
 @dlt.resource(name="products", write_disposition="merge", primary_key="id")
-def products(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None) -> Iterator[dict]:
-    yield from _incremental("products", row_limit, lookback_days, window)
+def products(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _incremental("products", window)
 
 
 @dlt.source
-def demo_api_source(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None):
-    yield users(row_limit=row_limit, lookback_days=lookback_days, window=window)
-    yield orders(row_limit=row_limit, lookback_days=lookback_days, window=window)
-    yield products(row_limit=row_limit, lookback_days=lookback_days, window=window)
+def demo_api_source(window: LoadWindow | None = None):
+    yield users(window=window)
+    yield orders(window=window)
+    yield products(window=window)
 
 
 demo_api_pipeline = PipelineSpec(
     name="demo_api",
     description="demo-data-api users, orders & products via authenticated GCP→GCP calls (incremental)",
-    source=lambda p: demo_api_source(
-        row_limit=p.row_limit, lookback_days=demo_api_pipeline.lookback_days, window=p.window
-    ),
+    source=lambda p: demo_api_source(window=p.window),
     pipeline_name="demo_api",
     db_name="demo_api.duckdb",
     refresh=None,  # incremental: preserve the updated_at cursor + existing rows across runs
-    lookback_days=1,  # re-scan the last day each run for late updates
-    grain="hour",  # timestamp cursor; backfillable via --start (mapped to updated_since)
-    isolate_resources=True,  # users/orders/products are independent — one failing shouldn't block the rest
+    incremental=True,  # timestamp cursor; backfillable via --start (mapped to updated_since)
 )
 
 
 # ── demo_api_flaky: transient-error stress (request-level retry + backoff) ──
 
 
-def _post_flaky(resource: str, rows: int) -> list[dict]:
-    """POST /flaky, retrying its intentional 5xx failures with exponential backoff."""
-    for attempt in Retrying(
-        stop=stop_after_attempt(MAX_FLAKY_RETRIES),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        retry=retry_if_exception(_is_retryable_status),
-        reraise=True,
-    ):
-        with attempt:
-            resp = requests.post(
-                _url("/flaky"), json={"resource": resource, "rows": rows}, headers=_auth_headers(), timeout=60
-            )
-            resp.raise_for_status()
-            return resp.json()
-    return []  # unreachable (reraise=True), keeps type checkers happy
-
-
 @dlt.resource(name=f"flaky_{FLAKY_RESOURCE}", write_disposition="append")
-def flaky_resource(row_limit: int | None = None) -> Iterator[dict]:
+def flaky_resource() -> Iterator[dict]:
     # append (not replace): each run accumulates, so N runs against the 50%-failing endpoint should
     # land exactly FLAKY_REQUEST_ROWS * N rows — the eventual-consistency-under-flakiness invariant.
-    count = 0
-    for row in _post_flaky(FLAKY_RESOURCE, FLAKY_REQUEST_ROWS):
-        yield row
-        count += 1
-        if row_limit and count >= row_limit:
-            return
+    # The shared client retries the endpoint's intentional 5xx failures with backoff.
+    yield from request_json(
+        "POST",
+        _url("/flaky"),
+        json={"resource": FLAKY_RESOURCE, "rows": FLAKY_REQUEST_ROWS},
+        headers=_auth_headers(),
+        max_attempts=MAX_FLAKY_RETRIES,
+    )
 
 
 @dlt.source
-def demo_api_flaky_source(row_limit: int | None = None):
-    yield flaky_resource(row_limit=row_limit)
+def demo_api_flaky_source():
+    yield flaky_resource()
 
 
 def _expect_rows(row_counts: dict[str, int], table: str, expected: int) -> None:
-    """Pre-load gate: the batch about to load must contain exactly `expected` rows for `table`.
-
-    Runs on the normalized row counts before the load, so a short/over batch is rejected and never
-    reaches the destination.
-    """
+    """Post-load validation: this run must have loaded exactly `expected` rows for `table`."""
     actual = row_counts.get(table, 0)
     if actual != expected:
         raise ValueError(f"{table}: expected {expected} rows this load, got {actual}")
     logger.info("count check passed", table=table, expected=expected, actual=actual)
 
 
-def _validate_flaky(row_counts: dict[str, int]) -> None:
+def _validate_flaky(pipeline: dlt.Pipeline, row_counts: dict[str, int]) -> None:
     _expect_rows(row_counts, f"flaky_{FLAKY_RESOURCE}", FLAKY_REQUEST_ROWS)
 
 
 demo_api_flaky_pipeline = PipelineSpec(
     name="demo_api_flaky",
     description="Stress test: demo-data-api /flaky (501 ~50%) with retry+backoff; appends 100 rows/run",
-    source=lambda p: demo_api_flaky_source(row_limit=p.row_limit),
+    source=lambda p: demo_api_flaky_source(),
     pipeline_name="demo_api_flaky",
     db_name="demo_api_flaky.duckdb",
     refresh=None,  # append: accumulate across runs (100*N rows after N runs); don't drop the table
-    gate_fn=_validate_flaky,
+    validate_fn=_validate_flaky,
 )
 
 
 # ── demo_api_limited: rate-limit stress (paginate + honor 429 Retry-After) ──
 
 
-def _fetch_limited(resource: str, rows: int) -> list[dict]:
-    """Paginate /limited (10 rows/page), sleeping on 429 per Retry-After before retrying the page."""
+def _fetch_limited(resource: str, rows: int) -> Iterator[dict]:
+    """Paginate /limited (10 rows/page); the shared client sleeps out 429 Retry-After per page."""
     total_pages = math.ceil(rows / LIMITED_ROWS_PER_PAGE)
-    collected: list[dict] = []
-    page = 1
-    while page <= total_pages:
-        resp = requests.post(
+    for page in range(1, total_pages + 1):
+        body = request_json(
+            "POST",
             _url("/limited"),
             json={"resource": resource, "rows": rows, "page": page},
             headers=_auth_headers(),
-            timeout=60,
         )
-        if resp.status_code == 429:
-            retry_after = int(resp.headers.get("Retry-After", DEFAULT_RETRY_AFTER))
-            logger.info("limited: rate-limited, waiting", retry_after=retry_after, page=page)
-            time.sleep(retry_after)
-            continue  # retry the same page
-        resp.raise_for_status()
-        body = resp.json()
-        collected.extend(body["data"])
+        yield from body["data"]
         if not body["has_next_page"]:
-            break
-        page += 1
-    return collected
-
-
-@dlt.resource(name=f"limited_{LIMITED_RESOURCE}", write_disposition="replace")
-def limited_resource(row_limit: int | None = None) -> Iterator[dict]:
-    count = 0
-    for row in _fetch_limited(LIMITED_RESOURCE, LIMITED_REQUEST_ROWS):
-        yield row
-        count += 1
-        if row_limit and count >= row_limit:
             return
 
 
+@dlt.resource(name=f"limited_{LIMITED_RESOURCE}", write_disposition="replace")
+def limited_resource() -> Iterator[dict]:
+    yield from _fetch_limited(LIMITED_RESOURCE, LIMITED_REQUEST_ROWS)
+
+
 @dlt.source
-def demo_api_limited_source(row_limit: int | None = None):
-    yield limited_resource(row_limit=row_limit)
+def demo_api_limited_source():
+    yield limited_resource()
 
 
-def _validate_limited(row_counts: dict[str, int]) -> None:
+def _validate_limited(pipeline: dlt.Pipeline, row_counts: dict[str, int]) -> None:
     _expect_rows(row_counts, f"limited_{LIMITED_RESOURCE}", LIMITED_REQUEST_ROWS)
 
 
 demo_api_limited_pipeline = PipelineSpec(
     name="demo_api_limited",
     description="Stress test: demo-data-api /limited (10/page, 429 + Retry-After) with paginated backoff",
-    source=lambda p: demo_api_limited_source(row_limit=p.row_limit),
+    source=lambda p: demo_api_limited_source(),
     pipeline_name="demo_api_limited",
     db_name="demo_api_limited.duckdb",
     refresh="drop_resources",  # fresh sample each run
-    gate_fn=_validate_limited,
+    validate_fn=_validate_limited,
 )

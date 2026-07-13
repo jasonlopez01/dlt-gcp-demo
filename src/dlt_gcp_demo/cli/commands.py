@@ -10,8 +10,8 @@ from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
+    ConcurrentRunError,
     NotBackfillableError,
-    ResourceRunError,
     UnknownPipelineError,
     UnknownResourceError,
     get_spec,
@@ -47,13 +47,12 @@ def run(
     row_limit: int | None = typer.Option(None, "--row-limit", help="Cap each resource to N records."),
     full: bool = typer.Option(False, "--full", help="Full load; ignore the configured row limit."),
     start: str | None = typer.Option(
-        None, "--start", help="Backfill window start (date 'YYYY-MM-DD' or ISO timestamp); incremental pipelines only."
+        None, "--start", help="Backfill window start date 'YYYY-MM-DD' (inclusive); incremental pipelines only."
     ),
     end: str | None = typer.Option(
         None,
         "--end",
-        help="Backfill window end (default: now). A date is midnight UTC — an exclusive instant, so "
-        "for hour-grain pipelines (e.g. shopify) pass a timestamp to include that day.",
+        help="Backfill window end date 'YYYY-MM-DD' (inclusive; the whole named day is loaded). Default: now.",
     ),
     resource: list[str] | None = typer.Option(
         None, "--resource", help="Run only this resource (repeatable). Default: all of the pipeline's resources."
@@ -62,8 +61,9 @@ def run(
     """Run a registered dlt pipeline by name.
 
     With no --start/--end the pipeline runs incrementally (cursor-driven). Passing a window
-    backfills exactly that range; reference/forecast pipelines reject it. --resource narrows the run
-    to a subset of the pipeline's resources (e.g. re-run just one that failed).
+    backfills exactly that inclusive date range; reference/forecast pipelines reject it.
+    --resource narrows the run to a subset of the pipeline's resources (e.g. re-run just one
+    that failed, or schedule resources independently so one failure can't block the others).
     """
     limit = None if full else (row_limit if row_limit is not None else APP_CONFIG.PIPELINE_ROW_LIMIT)
     # Parse the window first: a bad --start/--end is a request error, distinct from a run failure.
@@ -91,9 +91,9 @@ def run(
         logger.error("unknown resource", pipeline=name, unknown=exc.unknown)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
-    except ResourceRunError as exc:
-        # Isolated run: some resources loaded, some failed — a real (partial) run failure.
-        logger.error("resource run failure", pipeline=name, failures=exc.failures)
+    except ConcurrentRunError as exc:
+        # Another run of this pipeline holds the run lock; fail fast and let the scheduler retry.
+        logger.error("pipeline already running", pipeline=name)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
     _render_run_result(result)

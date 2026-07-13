@@ -2,16 +2,15 @@
 
 Shopify's REST Admin API is legacy (new apps must use the GraphQL Admin API as of 2025), so this
 uses GraphQL. Each resource is fetched with cursor pagination, filtered by `updated_at` for
-incremental loads, and merged on `id`. Orders/products/customers all get edited after creation
-(refunds, fulfillment, price/inventory changes), so `PipelineSpec.lookback_days` re-scans a recent
-window each run.
+incremental loads via the shared `incremental_rows` loop, and merged on `id`. Orders/products/
+customers all get edited after creation (refunds, fulfillment, price/inventory changes), so a
+lookback window re-scans recent days each run.
 
 Auth: a client-credentials Admin API token from GCP Secret Manager (see utils.shopify_auth); the
 store domain is config. Order line items normalize into a child table, so the flat schema loads
 as parquet.
 """
 
-import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 
@@ -20,12 +19,14 @@ import requests
 from dlt.common.exceptions import TerminalValueError
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
-from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, parse_datetime, resolve_load_window
+from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, incremental_rows, parse_datetime
+from dlt_gcp_demo.dlt.http_client import request_json
 from dlt_gcp_demo.utils.shopify_auth import get_admin_token
 
 API_VERSION = "2025-01"  # confirm against the store's supported versions at test time
 PAGE_SIZE = 100
 INITIAL_SINCE = "2020-01-01T00:00:00Z"  # cursor start on the first run (full backfill)
+LOOKBACK_DAYS = 7  # orders get edited/refunded/fulfilled after creation — re-scan the last week
 MAX_THROTTLE_RETRIES = 5
 
 
@@ -45,25 +46,40 @@ def _token() -> str:
     return get_admin_token(_store_domain())
 
 
+def _retry_throttled(response: requests.Response | None, exception: BaseException | None) -> bool:
+    """Shared-client retry predicate for Shopify's cost-based rate limit (leaky bucket).
+
+    Shopify signals throttling as a THROTTLED GraphQL error inside a 200 response, so a status
+    policy can't see it; this predicate retries those (with the client's backoff, letting the
+    bucket refill) while leaving every other body for `_graphql` to inspect.
+    """
+    if response is None or response.status_code != 200:
+        return False
+    try:
+        errors = response.json().get("errors") or []
+    except ValueError:
+        return False
+    return any((e.get("extensions") or {}).get("code") == "THROTTLED" for e in errors)
+
+
 def _graphql(query: str, variables: dict) -> dict:
-    """POST a GraphQL query, retrying on Shopify's cost-based THROTTLED errors (leaky bucket)."""
-    for attempt in range(MAX_THROTTLE_RETRIES):
-        resp = requests.post(
-            _endpoint(),
-            json={"query": query, "variables": variables},
-            headers={"X-Shopify-Access-Token": _token(), "Content-Type": "application/json"},
-            timeout=60,
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        errors = body.get("errors")
-        if not errors:
-            return body
-        if any((e.get("extensions") or {}).get("code") == "THROTTLED" for e in errors):
-            time.sleep(2**attempt)  # back off and let the bucket refill
-            continue
+    """POST a GraphQL query; the shared client retries transport failures and THROTTLED bodies.
+
+    If the throttle retries run out, the client returns the last THROTTLED body and the errors
+    check below raises it, so exhaustion still fails loudly.
+    """
+    body = request_json(
+        "POST",
+        _endpoint(),
+        json={"query": query, "variables": variables},
+        headers={"X-Shopify-Access-Token": _token(), "Content-Type": "application/json"},
+        max_attempts=MAX_THROTTLE_RETRIES,
+        retry_condition=_retry_throttled,
+    )
+    errors = body.get("errors")
+    if errors:
         raise RuntimeError(f"Shopify GraphQL errors: {errors}")
-    raise RuntimeError("Shopify GraphQL: exceeded throttle retries")
+    return body
 
 
 def _to_shopify(dt: datetime) -> str:
@@ -75,48 +91,37 @@ def _load_connection(
     query: str,
     root_field: str,
     clean: Callable[[dict], dict],
-    row_limit: int | None,
-    lookback_days: int,
     window: LoadWindow | None,
 ) -> Iterator[dict]:
-    """Incrementally load a GraphQL connection. `resolve_load_window` picks the [start, end] range:
-    an explicit backfill `window`, else resume from the `updated_at` cursor minus a `lookback_days`
-    window, else the full backfill. Page through with `after`/`endCursor` and yield cleaned rows;
-    `merge` on `id` keeps re-fetched rows idempotent while applying edits.
-    """
-    state = dlt.current.resource_state()
-    last_updated = state.get("last_updated_at")
-    start_dt, end_dt = resolve_load_window(
-        cursor=parse_datetime(last_updated) if last_updated else None,
-        lookback_days=lookback_days,
-        default_start=parse_datetime(INITIAL_SINCE),
-        default_end=datetime.now(UTC),
-        window=window,
-    )
-    # hour-grain: bound both ends of Shopify's `updated_at` filter. The upper bound is benign for a
-    # scheduled run (end = now) and lets an explicit backfill target a closed window.
-    filter_str = f"updated_at:>='{_to_shopify(start_dt)}' AND updated_at:<='{_to_shopify(end_dt)}'"
+    """Incrementally load a GraphQL connection through the shared `incremental_rows` loop.
 
-    cursor = None
-    count = 0
-    max_updated = last_updated or INITIAL_SINCE
-    while True:
-        body = _graphql(query, {"first": PAGE_SIZE, "after": cursor, "query": filter_str})
-        connection = body["data"][root_field]
-        for edge in connection["edges"]:
-            row = clean(edge["node"])
-            yield row
-            if row.get("updated_at") and row["updated_at"] > max_updated:
-                max_updated = row["updated_at"]
-            count += 1
-            if row_limit and count >= row_limit:
-                state["last_updated_at"] = max_updated
+    Pages with `after`/`endCursor` under an `updated_at` range filter; `merge` on `id` keeps
+    re-fetched rows idempotent while applying edits.
+    """
+
+    def fetch(start_dt: datetime, end_dt: datetime) -> Iterator[dict]:
+        # bound both ends of Shopify's filter: the end instant is inclusive (end-of-day for an
+        # explicit window, now for a scheduled run), so a backfill targets a closed range.
+        filter_str = f"updated_at:>='{_to_shopify(start_dt)}' AND updated_at:<='{_to_shopify(end_dt)}'"
+        cursor = None
+        while True:
+            body = _graphql(query, {"first": PAGE_SIZE, "after": cursor, "query": filter_str})
+            connection = body["data"][root_field]
+            for edge in connection["edges"]:
+                yield clean(edge["node"])
+            page_info = connection["pageInfo"]
+            if not page_info["hasNextPage"]:
                 return
-        page_info = connection["pageInfo"]
-        if not page_info["hasNextPage"]:
-            break
-        cursor = page_info["endCursor"]
-    state["last_updated_at"] = max_updated
+            cursor = page_info["endCursor"]
+
+    yield from incremental_rows(
+        fetch,
+        cursor_from_row=lambda r: r.get("updated_at"),
+        default_start=parse_datetime(INITIAL_SINCE),
+        lookback_days=LOOKBACK_DAYS,
+        window=window,
+        state_key="last_updated_at",
+    )
 
 
 # ── GraphQL queries (sorted by UPDATED_AT so the cursor advances monotonically) ──
@@ -216,44 +221,35 @@ def _clean_customer(n: dict) -> dict:
 
 
 @dlt.resource(name="shopify_orders", write_disposition="merge", primary_key="id")
-def shopify_orders(
-    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
-) -> Iterator[dict]:
-    yield from _load_connection(ORDERS_QUERY, "orders", _clean_order, row_limit, lookback_days, window)
+def shopify_orders(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _load_connection(ORDERS_QUERY, "orders", _clean_order, window)
 
 
 @dlt.resource(name="shopify_products", write_disposition="merge", primary_key="id")
-def shopify_products(
-    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
-) -> Iterator[dict]:
-    yield from _load_connection(PRODUCTS_QUERY, "products", _clean_product, row_limit, lookback_days, window)
+def shopify_products(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _load_connection(PRODUCTS_QUERY, "products", _clean_product, window)
 
 
 @dlt.resource(name="shopify_customers", write_disposition="merge", primary_key="id")
-def shopify_customers(
-    row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None
-) -> Iterator[dict]:
-    yield from _load_connection(CUSTOMERS_QUERY, "customers", _clean_customer, row_limit, lookback_days, window)
+def shopify_customers(window: LoadWindow | None = None) -> Iterator[dict]:
+    yield from _load_connection(CUSTOMERS_QUERY, "customers", _clean_customer, window)
 
 
 @dlt.source
-def shopify_source(row_limit: int | None = None, lookback_days: int = 0, window: LoadWindow | None = None):
-    yield shopify_orders(row_limit=row_limit, lookback_days=lookback_days, window=window)
-    yield shopify_products(row_limit=row_limit, lookback_days=lookback_days, window=window)
-    yield shopify_customers(row_limit=row_limit, lookback_days=lookback_days, window=window)
+def shopify_source(window: LoadWindow | None = None):
+    yield shopify_orders(window=window)
+    yield shopify_products(window=window)
+    yield shopify_customers(window=window)
 
 
 shopify_pipeline = PipelineSpec(
     name="shopify",
     description="Shopify store orders, products & customers via the GraphQL Admin API",
-    source=lambda p: shopify_source(
-        row_limit=p.row_limit, lookback_days=shopify_pipeline.lookback_days, window=p.window
-    ),
+    source=lambda p: shopify_source(window=p.window),
     pipeline_name="shopify",
     db_name="shopify.duckdb",
     refresh=None,  # incremental: preserve the updatedAt cursor + existing rows across runs
-    lookback_days=7,  # orders get edited/refunded/fulfilled after creation — re-scan the last week
-    grain="hour",  # timestamp-level cursor; backfillable via --start/--end (sub-day precision)
+    incremental=True,  # timestamp cursor; backfillable via --start/--end (whole days)
     # parquet (default): dlt normalizes order line items into a child table, so there are no
     # json columns to force jsonl.
 )
