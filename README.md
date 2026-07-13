@@ -42,7 +42,17 @@ APP_CONFIG_FILE=local.env uv run dlt-gcp-demo show pokemon                # open
 
 All CLI commands address a pipeline by its short registry name (e.g. `pokemon`); the dlt `pipeline_name` (e.g. `rest_api_pokemon`) is an internal detail of the spec that names the duckdb file and local state dir.
 
-**Adding a pipeline:** define a `PipelineSpec` in a new module under `src/dlt_gcp_demo/dlt/` and add it to `REGISTRY` in `registry.py`; the shared orchestration (destination, dataset, audit table, optional validation) is handled by `run_pipeline`.
+**Adding a pipeline:** define a `PipelineSpec` in a new module under `src/dlt_gcp_demo/dlt/` and add it to `REGISTRY` in `registry.py`; the shared orchestration (destination, dataset, run lock, retries, row caps, audit table, optional validation) is handled by `run_pipeline`. A pipeline module only writes what is unique to its source:
+
+- HTTP calls go through `http_client.request_json`, the one seam that owns the transient-failure policy. It's backed by dlt's retrying requests Client (pooled sessions, connection/5xx backoff, 429 Retry-After incl. HTTP-date, optional body-level retry predicates), configured with explicit args so dlt's toml/env config stays unused; pipeline modules write just their pagination shape.
+- Incremental resources wrap their fetch in `base.incremental_rows`, which owns the whole cursor lifecycle (stored cursor, lookback re-scan, explicit backfill windows, row-cap-safe state commits). The module supplies a `fetch(start, end)` generator, the cursor field, and a lookback constant.
+- Reference/forecast resources are plain generators; `write_disposition` + `refresh` pick the load strategy.
+
+**Backfills:** `run <name> --start YYYY-MM-DD [--end YYYY-MM-DD]` loads exactly that inclusive date range on incremental pipelines (whole days everywhere; both bounds included). Reference/forecast pipelines reject a window. A backfill over old data never regresses the stored cursor.
+
+**Concurrency:** overlapping runs of the same pipeline are rejected by a per-pipeline run lock (a GCS lock object next to the staging data when deployed, a local lock file in dev); the second run fails fast with `ConcurrentRunError` (HTTP 409 via the API). Stale locks from crashed runs are broken automatically after 2 hours.
+
+**Per-resource isolation** is handled at the orchestrator, not in-process: schedule resources as separate runs with `--resource <name>` (repeatable) so one resource's failure can't block the others, and re-run just the failed one the same way.
 
 ### Load strategies (demonstrated)
 
@@ -54,9 +64,12 @@ The registered pipelines intentionally cover different data shapes and load stra
 | `tickers` | Marketstack | ticker reference metadata | full replace |
 | `weather_forecast` | Open-Meteo | rolling 7-day forecast | **append** snapshots stamped with an `as_of` timestamp |
 | `weather_history` | Open-Meteo | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent) |
-| `stocks` | Marketstack | EOD prices + splits + dividends | **incremental** multi-resource — cursor + `merge` + `lookback_days` |
+| `stocks` | Marketstack | EOD prices + splits + dividends | **incremental** multi-resource — cursor + `merge` + lookback |
+| `shopify` | Shopify GraphQL | orders, products & customers | **incremental** — `updatedAt` cursor + `merge` + 7-day lookback |
+| `demo_api` | demo-data-api (Cloud Run) | users, orders & products | **incremental** — GCP→GCP via OIDC, `updated_since` cursor + `merge` |
+| `demo_api_flaky` / `demo_api_limited` | demo-data-api | stress tests | append / replace behind retry + rate-limit handling, count-validated |
 
-**Incremental loading & late-arriving data.** `weather_history` and `stocks` resume from a per-resource cursor (the newest date loaded, tracked in dlt resource state) and only fetch new days, using `write_disposition="merge"` so re-runs never duplicate. `PipelineSpec.lookback_days` re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (stock prices get split/dividend-adjusted; the `stocks` pipeline uses `lookback_days=3`). Verified: with `lookback_days=1` a re-run re-loads the last 2 days, `lookback_days=3` re-loads the last 4, and the table stays idempotent (no duplicates) at any window size.
+**Incremental loading & late-arriving data.** The incremental pipelines (`weather_history`, `stocks`, `shopify`, `demo_api`) resume from a per-resource cursor (tracked in dlt resource state by the shared `incremental_rows` loop) and only fetch new data, using `write_disposition="merge"` so re-runs never duplicate. Each source's `LOOKBACK_DAYS` constant re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (stock prices get split/dividend-adjusted, so `stocks` uses 3; Shopify orders get edited for a while, so it uses 7). The merge/lookback/cursor semantics are pinned by end-to-end duckdb tests (`tests/unit/test_runner_e2e.py`).
 
 ### Staging format & nested data (BigQuery)
 
@@ -64,6 +77,8 @@ When a `BIGQUERY_STAGING_BUCKET` is set, dlt bulk-loads via GCS, and each pipeli
 
 - **`parquet`** (default) — most efficient; best for flat/scalar or normalized schemas.
 - **`jsonl`** — needed for pipelines that keep nested data as JSON columns (via `max_table_nesting=0`), because BigQuery can't load a `json`-typed column from parquet. Yields native BigQuery `JSON` columns (e.g. the `pokemon` pipeline).
+
+> **TODO:** run a parquet-vs-jsonl staged-load speed/cost comparison on a large pipeline. If parquet's win turns out marginal at our volumes, standardize on jsonl and delete the `loader_file_format` knob.
 
 How much to normalize is a per-pipeline data-modeling choice. dlt has **no native BigQuery `RECORD`/`STRUCT`/`REPEATED` type** — nested data lands one of these ways:
 
@@ -100,13 +115,16 @@ dlt-gcp-demo/
 │   ├── cli/
 │   │   └── commands.py      # run / list-pipelines / show
 │   ├── dlt/                 # pipelines + shared runner
-│   │   ├── base.py          # PipelineSpec, PipelineRunResult, destination/staging
+│   │   ├── base.py          # PipelineSpec, windows, incremental_rows, destination/staging
 │   │   ├── registry.py      # REGISTRY + run_pipeline
-│   │   ├── rest_api_pokemon.py
+│   │   ├── http_client.py   # shared HTTP retry/backoff/rate-limit policy
+│   │   ├── pokemon.py
 │   │   ├── weather.py       # weather_forecast + weather_history
+│   │   ├── shopify.py
+│   │   ├── demo_api.py      # GCP→GCP ingestion + flaky/limited stress tests
 │   │   └── marketstack.py   # stocks + tickers
 │   ├── app/                 # reserved for application models/logic
-│   ├── utils/               # GCP auth, Secret Manager, caching helpers
+│   ├── utils/               # GCP auth, Secret Manager, run lock, caching helpers
 │   └── config/              # App and environment config
 │       ├── app_config.py
 │       ├── gcp_env.py

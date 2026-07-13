@@ -449,7 +449,7 @@ wheels = [
 
 [[package]]
 name = "dlt"
-version = "1.27.0"
+version = "1.27.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -478,9 +478,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "tzdata" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/80/4cc5a1af42e2b9aa3b4a7a8285f1f28fd889a2270bf7c76f812295bbec5b/dlt-1.27.0.tar.gz", hash = "sha256:cec18a34386150ac1620b2f1b5aa160f08e171ec0609af5da573792277f5218c", size = 1069777, upload-time = "2026-05-18T21:07:19.941Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/40/5aab6d1ff64226df39a3e241e31452907e32793e18f87ec99c956ce0ddd0/dlt-1.27.2.tar.gz", hash = "sha256:e9cf70883df0d04a1d40e1dea95d34dee29de978a9500d1d434eae881b5d0279", size = 1070289, upload-time = "2026-05-29T16:33:47.725Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/76/23/26e6dcc639bd74025e6b54bb5af140a0a7582047e6b848d072cb947b271a/dlt-1.27.0-py3-none-any.whl", hash = "sha256:69ac35c56f9b319ab3ae5378df2bc199bf746073df287fdd17994f44efd27ad0", size = 1347146, upload-time = "2026-05-18T21:07:23.631Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/69/d30f79f9fc1f08268c71c4a17f150429f4d00833f18f51059250c02ee03b/dlt-1.27.2-py3-none-any.whl", hash = "sha256:1c54d394864ca2cf1b042a28dafe393f24afbd60653edffc20dc6b77066cab2a", size = 1347718, upload-time = "2026-05-29T16:33:43.835Z" },
 ]
 
 [package.optional-dependencies]
@@ -511,6 +511,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "google-auth" },
     { name = "google-cloud-secret-manager" },
+    { name = "google-cloud-storage" },
     { name = "psutil" },
     { name = "pyarrow" },
     { name = "pydantic", extra = ["email"] },
@@ -537,10 +538,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dlt", extras = ["bigquery", "gs"], specifier = ">=1.27.0" },
+    { name = "dlt", extras = ["bigquery", "gs"], specifier = "~=1.27.2" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "google-auth", specifier = ">=2.40.0" },
     { name = "google-cloud-secret-manager", specifier = ">=2.20.0" },
+    { name = "google-cloud-storage", specifier = ">=3.0.0" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pyarrow", specifier = ">=24.0.0" },
     { name = "pydantic", extras = ["email"], specifier = ">=2.12.5" },
@@ -554,7 +556,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "dlt", extras = ["duckdb", "hub"], specifier = ">=1.27.0" },
+    { name = "dlt", extras = ["duckdb", "hub"], specifier = "~=1.27.2" },
     { name = "faker", specifier = ">=40.28.1" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "ibis-framework", specifier = ">=12.0.0" },
