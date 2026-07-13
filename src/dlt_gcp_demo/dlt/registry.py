@@ -22,6 +22,7 @@ from dlt_gcp_demo.dlt.base import (
     dataset_name,
     resolve_destination,
     resolve_staging,
+    write_audit_rows,
 )
 from dlt_gcp_demo.dlt.demo_api import (
     demo_api_flaky_pipeline,
@@ -125,13 +126,8 @@ def _row_counts(pipeline: dlt.Pipeline) -> dict[str, int]:
 
 
 def _load_audit(pipeline: dlt.Pipeline, load_info: object, audit_file_format: str | None) -> None:
-    """Append the run's LoadInfo to the append-only _load_info audit table."""
-    pipeline.run(
-        dlt.resource([load_info], name="_load_info", max_table_nesting=0),
-        refresh=None,
-        write_disposition="append",
-        loader_file_format=audit_file_format,
-    )
+    """Append the run's LoadInfo to the append-only _load_info audit table (non-fatal)."""
+    write_audit_rows(pipeline, [load_info], "_load_info", loader_file_format=audit_file_format)
 
 
 # Register new pipelines by importing above and adding to list below

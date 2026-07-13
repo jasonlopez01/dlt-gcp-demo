@@ -232,6 +232,23 @@ def test_validation_skipped_under_row_limit(pipelines_dir, monkeypatch):
     assert result.row_counts == {"items": 1}
 
 
+def test_audit_write_drift_does_not_fail_the_run(pipelines_dir, monkeypatch):
+    # reproduce the 2026-07-13 incident: dlt's stored schema lists the audit table but the
+    # destination doesn't have it (e.g. a recreated database), so the audit append sees no
+    # schema delta, skips the CREATE, and aborts. The run must survive: the data load succeeded.
+    spec = _make_spec("e2e_drift", [{"id": 1}, {"id": 2}])
+    monkeypatch.setitem(registry.REGISTRY, "e2e_drift", spec)
+    registry.run_pipeline("e2e_drift")  # creates items + _load_info, schema now lists both
+
+    con = duckdb.connect(f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/e2e_drift.duckdb")
+    con.execute(f"drop table {dataset_name('e2e_drift')}._load_info")  # drift: schema kept, table gone
+    con.close()
+
+    result = registry.run_pipeline("e2e_drift")  # audit write fails inside; run must not
+    assert result.row_counts == {"items": 2}
+    assert _count("e2e_drift", "items") == 2
+
+
 # ── resource narrowing + run lock ──
 
 

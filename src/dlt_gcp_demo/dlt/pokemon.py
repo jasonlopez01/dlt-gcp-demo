@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 import dlt
 
 from dlt_gcp_demo.config.logging_config import get_logger
-from dlt_gcp_demo.dlt.base import PipelineSpec
+from dlt_gcp_demo.dlt.base import PipelineSpec, write_audit_rows
 from dlt_gcp_demo.dlt.http_client import request_json
 
 logger = get_logger(__name__)
@@ -111,11 +111,9 @@ def validate_load_counts(pipeline: dlt.Pipeline, row_counts: dict[str, int]) -> 
                 }
             )
 
-    pipeline.run(
-        dlt.resource(results, name="_load_validation", max_table_nesting=0),
-        refresh=None,
-        write_disposition="append",
-    )
+    # Bookkeeping only — the pass/fail verdict below is what fails the run, so a write failure
+    # (e.g. dlt schema drift) must not mask or fabricate a validation outcome.
+    write_audit_rows(pipeline, results, "_load_validation")
 
     failed = [r for r in results if not r["passed"]]
     if failed:

@@ -20,7 +20,10 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.gcp_env import GCP_ENV_DATA
+from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.utils.gcp_auth.service_account import get_credentials
+
+logger = get_logger(__name__)
 
 # Supported dlt destination types (validated wherever a destination is recorded).
 DestinationType = Literal["duckdb", "bigquery"]
@@ -253,6 +256,39 @@ class PipelineSpec(BaseModel):
 def dataset_name(name: str) -> str:
     """Env-suffixed dataset name so environments never collide (e.g. pokemon_stage)."""
     return f"{name}_{APP_CONFIG.APP_ENV}"
+
+
+def write_audit_rows(pipeline: dlt.Pipeline, rows: list, table: str, loader_file_format: str | None = None) -> bool:
+    """Append bookkeeping rows (audit/validation results) to `table`, without failing the run.
+
+    Bookkeeping writes run AFTER the data load succeeded, so a failure here must not fail the
+    run: dlt schema state can drift from the destination (e.g. a recreated database whose local
+    schema still lists the table — dlt then sees no schema delta, skips the CREATE, and the
+    append aborts chronically until state is repaired). Failures are logged loudly and the
+    pending package is dropped so nothing leaks into the next run. Returns True if the write
+    landed.
+
+    Audit tables keep nested payloads as json columns (max_table_nesting=0), so staged loads
+    pass loader_file_format='jsonl' (BigQuery can't load json columns from parquet).
+    """
+    try:
+        pipeline.run(
+            dlt.resource(rows, name=table, max_table_nesting=0),
+            refresh=None,  # never inherit a data-load refresh: audit tables are append-only history
+            write_disposition="append",
+            loader_file_format=loader_file_format,
+        )
+        return True
+    except Exception as exc:
+        pipeline.drop_pending_packages()  # don't leak a half-extracted audit package
+        logger.error(
+            "audit write failed; the data load itself succeeded — repair the pipeline's dlt "
+            "state to restore audit history",
+            table=table,
+            pipeline=pipeline.pipeline_name,
+            error=str(exc),
+        )
+        return False
 
 
 def _bigquery_credentials() -> GcpDefaultCredentials | None:
