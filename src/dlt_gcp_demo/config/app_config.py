@@ -55,10 +55,9 @@ class AppConfigModel(BaseSettings):
     )
     PIPELINE_BUFFER_MAX_ITEMS: int | None = Field(
         default=None,
-        description="Cap dlt's data-writer buffer (rows held in memory before flushing to file). "
-        "None = dlt default (5000), which peaks ~1GiB on fat-row catalogs like pokemon; 200 "
-        "measured ~40% lower peak RSS at no wall-time cost. A DATA_WRITER__BUFFER_MAX_ITEMS env "
-        "var still overrides this (dlt resolves env first) for no-redeploy ops tuning.",
+        description="Cap dlt's data-writer buffer (rows held in memory before flushing to file); "
+        "bounds peak memory on fat-row catalogs. None = dlt default (5000). A "
+        "DATA_WRITER__BUFFER_MAX_ITEMS env var still overrides this (dlt resolves env first).",
     )
     # BigQuery settings — only used when PIPELINE_DESTINATION=bigquery
     BIGQUERY_PROJECT: str | None = Field(
