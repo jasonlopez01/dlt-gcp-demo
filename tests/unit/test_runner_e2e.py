@@ -1,0 +1,264 @@
+"""End-to-end runner tests against real local duckdb loads (no network, no GCP).
+
+These pin the load semantics that matter most, per strategy:
+- replace: re-runs don't duplicate,
+- append: re-runs accumulate,
+- merge + lookback: the re-fetched overlap is idempotent and revisions apply,
+- incremental cursor: persists across runs, and a row-capped run (`add_limit` closing the
+  generator early) commits the cursor for exactly the yielded rows,
+- post-load validation: receives (pipeline, row_counts), passes and fails correctly,
+- --resource narrowing and the per-pipeline run lock.
+
+They also pin the dlt internals the runner depends on (drop_pending_packages, last_trace row
+counts, add_limit closing generators), so a dlt upgrade that changes them fails loudly here.
+"""
+
+import dlt
+import duckdb
+import pytest
+
+from dlt_gcp_demo.config.app_config import APP_CONFIG
+from dlt_gcp_demo.dlt import registry
+from dlt_gcp_demo.dlt.base import (
+    PipelineSpec,
+    RunParams,
+    dataset_name,
+    incremental_rows,
+    parse_datetime,
+)
+from dlt_gcp_demo.utils.run_lock import ConcurrentRunError, pipeline_run_lock
+
+
+@pytest.fixture
+def pipelines_dir(tmp_path, monkeypatch):
+    """Isolate dlt state, duckdb files, and run locks into a per-test tmp dir."""
+    monkeypatch.setattr(APP_CONFIG, "LOCAL_PIPELINES_DIR", str(tmp_path))
+    return tmp_path
+
+
+def _table(name: str, table: str, order_by: str = "1"):
+    """Rows of a loaded table, read straight from the duckdb file."""
+    con = duckdb.connect(f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/{name}.duckdb", read_only=True)
+    try:
+        return con.execute(f"select * from {dataset_name(name)}.{table} order by {order_by}").fetchall()
+    finally:
+        con.close()
+
+
+def _count(name: str, table: str) -> int:
+    con = duckdb.connect(f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/{name}.duckdb", read_only=True)
+    try:
+        return con.execute(f"select count(*) from {dataset_name(name)}.{table}").fetchone()[0]
+    finally:
+        con.close()
+
+
+def _make_spec(name: str, rows: list[dict], *, write_disposition: str = "replace", **spec_kwargs) -> PipelineSpec:
+    """A spec loading `rows` (snapshotted at each extract) into an 'items' table."""
+
+    @dlt.source
+    def src():
+        yield dlt.resource(iter(list(rows)), name="items", write_disposition=write_disposition)
+
+    defaults = {"refresh": "drop_resources"}
+    return PipelineSpec(
+        name=name,
+        description="e2e test",
+        source=lambda p: src(),
+        pipeline_name=name,
+        db_name=f"{name}.duckdb",
+        **{**defaults, **spec_kwargs},
+    )
+
+
+def _incremental_spec(name: str, rows: list[dict]) -> PipelineSpec:
+    """An incremental merge spec over `rows` ({id, ts, value}), mimicking an updated_since API.
+
+    The fetch honors the resolved window start (like a real `updated_since` filter), and the
+    shared `incremental_rows` loop owns the cursor (state_key 'last_ts', lookback 1 day).
+    """
+
+    @dlt.resource(name="events", write_disposition="merge", primary_key="id")
+    def events(window=None):
+        def fetch(start, end):
+            return iter([r for r in rows if parse_datetime(r["ts"]) >= start])
+
+        yield from incremental_rows(
+            fetch,
+            cursor_from_row=lambda r: r["ts"],
+            default_start=parse_datetime("2024-01-01"),
+            lookback_days=1,
+            window=window,
+            state_key="last_ts",
+        )
+
+    @dlt.source
+    def src(window=None):
+        yield events(window=window)
+
+    return PipelineSpec(
+        name=name,
+        description="e2e incremental test",
+        source=lambda p: src(window=p.window),
+        pipeline_name=name,
+        db_name=f"{name}.duckdb",
+        refresh=None,
+        incremental=True,
+    )
+
+
+def _stored_cursor(name: str, key: str):
+    """Dig the stored cursor value out of the pipeline's persisted state."""
+    pipeline = dlt.attach(pipeline_name=name, pipelines_dir=APP_CONFIG.LOCAL_PIPELINES_DIR)
+
+    def find(node):
+        if isinstance(node, dict):
+            if key in node:
+                return node[key]
+            for value in node.values():
+                found = find(value)
+                if found is not None:
+                    return found
+        return None
+
+    return find(pipeline.state)
+
+
+# ── load strategies ──
+
+
+def test_replace_rerun_does_not_duplicate(pipelines_dir, monkeypatch):
+    rows = [{"id": 1}, {"id": 2}]
+    monkeypatch.setitem(registry.REGISTRY, "e2e_replace", _make_spec("e2e_replace", rows))
+    registry.run_pipeline("e2e_replace")
+    result = registry.run_pipeline("e2e_replace")
+    assert result.row_counts == {"items": 2}
+    assert _count("e2e_replace", "items") == 2  # replaced, not appended
+
+
+def test_append_rerun_accumulates(pipelines_dir, monkeypatch):
+    rows = [{"id": 1}, {"id": 2}]
+    spec = _make_spec("e2e_append", rows, write_disposition="append", refresh=None)
+    monkeypatch.setitem(registry.REGISTRY, "e2e_append", spec)
+    registry.run_pipeline("e2e_append")
+    registry.run_pipeline("e2e_append")
+    assert _count("e2e_append", "items") == 4
+
+
+def test_merge_lookback_applies_revisions_without_duplicates(pipelines_dir, monkeypatch):
+    rows = [
+        {"id": 1, "ts": "2024-01-01T00:00:00Z", "value": 1},
+        {"id": 2, "ts": "2024-01-02T00:00:00Z", "value": 1},
+        {"id": 3, "ts": "2024-01-03T00:00:00Z", "value": 1},
+    ]
+    monkeypatch.setitem(registry.REGISTRY, "e2e_merge", _incremental_spec("e2e_merge", rows))
+    first = registry.run_pipeline("e2e_merge")
+    assert first.row_counts == {"events": 3}
+    assert _stored_cursor("e2e_merge", "last_ts") == "2024-01-03T00:00:00Z"
+
+    # the source revises a row inside the lookback window and grows by one
+    rows[2]["value"] = 2
+    rows.append({"id": 4, "ts": "2024-01-04T00:00:00Z", "value": 1})
+
+    second = registry.run_pipeline("e2e_merge")
+    # cursor Jan 3 minus 1 day lookback -> re-fetches Jan 2 onward: ids 2, 3 (revised), 4
+    assert second.row_counts == {"events": 3}
+    loaded = _table("e2e_merge", "events", order_by="id")
+    assert len(loaded) == 4  # merge: no duplicates from the overlap
+    id3 = _table("e2e_merge", "events", order_by="id")[2]
+    assert 2 in id3  # the revision landed
+    assert _stored_cursor("e2e_merge", "last_ts") == "2024-01-04T00:00:00Z"
+
+
+def test_row_cap_commits_cursor_for_yielded_rows_only(pipelines_dir, monkeypatch):
+    rows = [
+        {"id": 1, "ts": "2024-01-01T00:00:00Z", "value": 1},
+        {"id": 2, "ts": "2024-01-02T00:00:00Z", "value": 1},
+        {"id": 3, "ts": "2024-01-03T00:00:00Z", "value": 1},
+    ]
+    monkeypatch.setitem(registry.REGISTRY, "e2e_cap", _incremental_spec("e2e_cap", rows))
+    result = registry.run_pipeline("e2e_cap", RunParams(row_limit=2))
+    assert result.row_counts == {"events": 2}
+    # add_limit closed the generator at the cap; the GeneratorExit path committed the cursor
+    # for exactly the yielded rows (not the full batch)
+    assert _stored_cursor("e2e_cap", "last_ts") == "2024-01-02T00:00:00Z"
+
+    # the next full run resumes from the capped cursor (minus lookback) and completes the table
+    registry.run_pipeline("e2e_cap")
+    assert _count("e2e_cap", "events") == 3
+    assert _stored_cursor("e2e_cap", "last_ts") == "2024-01-03T00:00:00Z"
+
+
+# ── post-load validation ──
+
+
+def test_validate_fn_receives_pipeline_and_counts_and_passes(pipelines_dir, monkeypatch):
+    seen = {}
+
+    def validate(pipeline, row_counts):
+        seen["counts"] = row_counts
+        with pipeline.sql_client() as client:  # the pipeline handle can query the destination
+            q = client.make_qualified_table_name("items")
+            seen["persisted"] = client.execute_sql(f"select count(*) from {q}")[0][0]
+
+    spec = _make_spec("e2e_validate", [{"id": 1}, {"id": 2}], validate_fn=validate)
+    monkeypatch.setitem(registry.REGISTRY, "e2e_validate", spec)
+    result = registry.run_pipeline("e2e_validate")
+    assert result.validation_passed is True
+    assert seen["counts"] == {"items": 2}
+    assert seen["persisted"] == 2
+
+
+def test_validate_fn_failure_fails_the_run_after_load(pipelines_dir, monkeypatch):
+    def validate(pipeline, row_counts):
+        raise ValueError("expected 5 rows this load, got 2")
+
+    spec = _make_spec("e2e_valfail", [{"id": 1}, {"id": 2}], validate_fn=validate)
+    monkeypatch.setitem(registry.REGISTRY, "e2e_valfail", spec)
+    with pytest.raises(ValueError, match="expected 5 rows"):
+        registry.run_pipeline("e2e_valfail")
+    # post-load validation: the data landed before the check failed (idempotent re-run recovers)
+    assert _count("e2e_valfail", "items") == 2
+
+
+def test_validation_skipped_under_row_limit(pipelines_dir, monkeypatch):
+    def validate(pipeline, row_counts):
+        raise AssertionError("must not run under a row cap")
+
+    spec = _make_spec("e2e_valskip", [{"id": 1}, {"id": 2}], validate_fn=validate)
+    monkeypatch.setitem(registry.REGISTRY, "e2e_valskip", spec)
+    result = registry.run_pipeline("e2e_valskip", RunParams(row_limit=1))
+    assert result.validation_passed is None
+    assert result.row_counts == {"items": 1}
+
+
+# ── resource narrowing + run lock ──
+
+
+def test_resource_narrowing_loads_only_selected(pipelines_dir, monkeypatch):
+    @dlt.source
+    def two():
+        yield dlt.resource(iter([{"id": 1}]), name="alpha", write_disposition="replace")
+        yield dlt.resource(iter([{"id": 2}]), name="beta", write_disposition="replace")
+
+    spec = PipelineSpec(
+        name="e2e_narrow",
+        description="e2e narrowing test",
+        source=lambda p: two(),
+        pipeline_name="e2e_narrow",
+        db_name="e2e_narrow.duckdb",
+        refresh="drop_resources",
+    )
+    monkeypatch.setitem(registry.REGISTRY, "e2e_narrow", spec)
+    result = registry.run_pipeline("e2e_narrow", RunParams(resources=("alpha",)))
+    assert result.row_counts == {"alpha": 1}
+
+
+def test_concurrent_run_rejected_by_lock(pipelines_dir, monkeypatch):
+    spec = _make_spec("e2e_lock", [{"id": 1}])
+    monkeypatch.setitem(registry.REGISTRY, "e2e_lock", spec)
+    with pipeline_run_lock("e2e_lock"):  # another "run" already holds the lock
+        with pytest.raises(ConcurrentRunError):
+            registry.run_pipeline("e2e_lock")
+    # released: the pipeline runs normally again
+    assert registry.run_pipeline("e2e_lock").row_counts == {"items": 1}
