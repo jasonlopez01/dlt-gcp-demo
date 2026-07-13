@@ -232,6 +232,22 @@ def test_validation_skipped_under_row_limit(pipelines_dir, monkeypatch):
     assert result.row_counts == {"items": 1}
 
 
+def test_buffer_cap_config_is_applied_to_dlt(pipelines_dir, monkeypatch):
+    # PIPELINE_BUFFER_MAX_ITEMS routes through dlt.config into the buffered writer's injected
+    # configuration (the memory-tuning knob; see app_config for the measurements behind it)
+    from dlt.common.configuration import resolve_configuration
+    from dlt.common.data_writers.buffered import BufferedDataWriter
+
+    monkeypatch.setattr(APP_CONFIG, "PIPELINE_BUFFER_MAX_ITEMS", 7)
+    spec = _make_spec("e2e_buffer", [{"id": 1}])
+    monkeypatch.setitem(registry.REGISTRY, "e2e_buffer", spec)
+    result = registry.run_pipeline("e2e_buffer")
+    assert result.row_counts == {"items": 1}
+
+    resolved = resolve_configuration(BufferedDataWriter.BufferedDataWriterConfiguration())
+    assert resolved.buffer_max_items == 7
+
+
 def test_audit_write_drift_does_not_fail_the_run(pipelines_dir, monkeypatch):
     # reproduce the 2026-07-13 incident: dlt's stored schema lists the audit table but the
     # destination doesn't have it (e.g. a recreated database), so the audit append sees no

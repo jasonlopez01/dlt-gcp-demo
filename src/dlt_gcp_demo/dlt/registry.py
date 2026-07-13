@@ -217,6 +217,11 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
 def _run_locked(spec: PipelineSpec, params: RunParams) -> PipelineRunResult:
     """The run body, executed while holding the pipeline's run lock."""
     row_limit = params.row_limit
+    if APP_CONFIG.PIPELINE_BUFFER_MAX_ITEMS:
+        # Bound peak memory: cap how many rows dlt's writers hold before flushing to file.
+        # dlt.config is process-global, which is safe here: runs never overlap (the run lock),
+        # and a DATA_WRITER__BUFFER_MAX_ITEMS env var still wins (dlt resolves env first).
+        dlt.config["data_writer.buffer_max_items"] = APP_CONFIG.PIPELINE_BUFFER_MAX_ITEMS
     staging = resolve_staging()  # GCS staging for BigQuery when configured, else None
     pipeline = dlt.pipeline(
         pipeline_name=spec.pipeline_name,
