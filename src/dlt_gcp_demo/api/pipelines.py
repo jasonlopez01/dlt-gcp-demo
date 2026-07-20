@@ -7,6 +7,8 @@ compare cost/efficiency against Cloud Run *Jobs*. The deployment is IAM-gated wi
 concurrency=1 (one run per instance) and the 60-minute max request timeout.
 """
 
+import json
+
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -66,7 +68,7 @@ def create_run(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     try:
-        return run_pipeline(
+        result = run_pipeline(
             name, RunParams(row_limit=limit, window=window, resources=tuple(resource) if resource else None)
         )
     except UnknownPipelineError as exc:
@@ -78,3 +80,6 @@ def create_run(
         raise HTTPException(status_code=409, detail=str(exc))
     # A load/validation error (e.g. a ValueError from validate_fn) is a server-side failure, not a
     # bad request — let it propagate to a 500 rather than mislabeling it 422.
+    # Also log the result as structured fields so it lands in Cloud Logging (jsonPayload).
+    logger.info("pipeline run result", **json.loads(result.model_dump_json()))
+    return result

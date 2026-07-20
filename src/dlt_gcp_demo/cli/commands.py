@@ -57,6 +57,11 @@ def run(
     resource: list[str] | None = typer.Option(
         None, "--resource", help="Run only this resource (repeatable). Default: all of the pipeline's resources."
     ),
+    output: str = typer.Option(
+        "table",
+        "--output",
+        help="Result format: 'table' (human) or 'json' (one PipelineRunResult line, for scripting).",
+    ),
 ) -> None:
     """Run a registered dlt pipeline by name.
 
@@ -64,6 +69,7 @@ def run(
     backfills exactly that inclusive date range; reference/forecast pipelines reject it.
     --resource narrows the run to a subset of the pipeline's resources (e.g. re-run just one
     that failed, or schedule resources independently so one failure can't block the others).
+    --output json emits the same PipelineRunResult the API returns, for machine capture.
     """
     limit = None if full else (row_limit if row_limit is not None else APP_CONFIG.PIPELINE_ROW_LIMIT)
     # Parse the window first: a bad --start/--end is a request error, distinct from a run failure.
@@ -96,7 +102,12 @@ def run(
         logger.error("pipeline already running", pipeline=name)
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)
-    _render_run_result(result)
+    if output == "json":
+        # Plain stdout (not rich) so the line is a clean, greppable PipelineRunResult — the same
+        # shape the API returns, so CLI and API benchmark captures are identical.
+        typer.echo(result.model_dump_json())
+    else:
+        _render_run_result(result)
 
 
 @app.command("list-pipelines")
