@@ -73,6 +73,25 @@ class AppConfigModel(BaseSettings):
         description="gs:// URI for GCS load staging (bulk-load into BigQuery). None = no staging (streaming inserts).",
     )
 
+    # Cloud Tasks — fan-out queue for API-triggered chunked backfills (POST /backfills enqueues one
+    # task per chunk, each an authenticated POST to /runs). None = the backfills endpoint is disabled.
+    CLOUD_TASKS_QUEUE: str | None = Field(
+        default=None, description="Cloud Tasks queue id for backfill fan-out. None disables POST /backfills."
+    )
+    CLOUD_TASKS_LOCATION: str | None = Field(
+        default=None, description="Cloud Tasks queue location/region (e.g. 'us-west1')."
+    )
+    CLOUD_TASKS_SERVICE_ACCOUNT: str | None = Field(
+        default=None,
+        description="Service account whose OIDC token Cloud Tasks attaches when calling the IAM-gated "
+        "service (needs run.invoker on it). Defaults to BIGQUERY_SERVICE_ACCOUNT when unset.",
+    )
+    SERVICE_BASE_URL: str | None = Field(
+        default=None,
+        description="Public base URL of this service, used to build backfill task targets. Unset = "
+        "derive from the incoming request (works behind Cloud Run's proxy).",
+    )
+
     # Shopify
     SHOPIFY_STORE_DOMAIN: str | None = Field(
         default=None, description="Shopify store domain, e.g. 'my-dev-store.myshopify.com'."

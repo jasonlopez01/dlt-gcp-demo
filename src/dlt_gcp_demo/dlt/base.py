@@ -90,6 +90,27 @@ def parse_window(start: str | None, end: str | None) -> LoadWindow | None:
     return window
 
 
+def chunk_window(window: LoadWindow, chunk_days: int) -> list[LoadWindow]:
+    """Split a backfill window into consecutive inclusive sub-windows of at most `chunk_days` days.
+
+    Returns a single-element `[window]` when chunking doesn't apply: `chunk_days <= 0`, or the
+    window has no end (an open end can't be divided). Otherwise the window is split into
+    back-to-back inclusive day ranges, e.g. `chunk_days=7` over Jan 1..Jan 20 ->
+    [Jan 1..Jan 7, Jan 8..Jan 14, Jan 15..Jan 20]; a span that already fits one chunk comes back
+    as a single window. Each sub-window is a valid backfill window, and because loads merge on the
+    primary key, running the chunks in any order loads the same rows as the whole window.
+    """
+    if chunk_days <= 0 or window.end is None:
+        return [window]
+    chunks: list[LoadWindow] = []
+    start = window.start
+    while start <= window.end:
+        end = min(start + timedelta(days=chunk_days - 1), window.end)
+        chunks.append(LoadWindow(start=start, end=end))
+        start = end + timedelta(days=1)
+    return chunks
+
+
 def resolve_load_window(
     *,
     cursor: datetime | None,
@@ -214,6 +235,31 @@ class PipelineRunResult(BaseModel):
         return {t: n for t, n in v.items() if not t.startswith("_dlt")}
 
 
+class BackfillResult(BaseModel):
+    """Summary of a chunked backfill: the per-chunk runs plus aggregates, for CLI/API rendering.
+
+    A backfill splits its window into chunks and runs them sequentially. Chunks that fail are
+    recorded in `failures` (window -> error) and don't abort the rest; `chunks_failed > 0` means a
+    re-run is needed to fill the gaps (safe, since loads are idempotent).
+    """
+
+    pipeline_name: str = Field(description="Registry name of the pipeline that was backfilled.")
+    window_start: date = Field(description="Overall backfill window start (inclusive).")
+    window_end: date | None = Field(description="Overall backfill window end (inclusive); None = source default end.")
+    chunk_days: int = Field(description="Days per chunk (0 = whole window in one run).")
+    chunks_planned: int = Field(description="Number of sub-windows the window was split into.")
+    chunks_succeeded: int = Field(description="Chunks that loaded successfully.")
+    chunks_failed: int = Field(description="Chunks that raised (see `failures`).")
+    total_rows: int = Field(description="Total rows loaded across succeeded chunks (excludes dlt internal tables).")
+    total_duration_sec: RoundedSeconds = Field(description="Summed load duration across succeeded chunks, in seconds.")
+    chunk_results: list[PipelineRunResult] = Field(
+        default_factory=list, description="Per-chunk run results, in run order (succeeded chunks)."
+    )
+    failures: dict[str, str] = Field(
+        default_factory=dict, description="Failed chunks: 'start..end' window -> error message."
+    )
+
+
 # A pipeline's source factory: builds its dlt source for a given run's params (window/resources;
 # row_limit is applied by the runner via add_limit).
 SourceFn = Callable[["RunParams"], object]
@@ -237,6 +283,12 @@ class PipelineSpec(BaseModel):
         default=False,
         description="Cursor-driven pipeline: resumes from stored state and accepts an explicit "
         "start/end backfill window. False (reference/forecast) rejects a window.",
+    )
+    backfill_chunk_days: int = Field(
+        default=0,
+        description="Default days per chunk when this pipeline is backfilled (0 = whole window in "
+        "one run). A `--chunk-days` on the backfill overrides it. Only meaningful for incremental "
+        "pipelines; bounds per-chunk memory/time and makes big backfills resumable.",
     )
     # TODO: run a parquet-vs-jsonl staged-load speed/cost comparison on a large pipeline; if the
     # parquet win is marginal, standardize on jsonl and delete this knob.

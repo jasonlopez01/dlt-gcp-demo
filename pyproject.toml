@@ -29,6 +29,7 @@ dependencies = [
     "pyarrow>=24.0.0",
     "psutil>=7.2.2",
     "google-cloud-secret-manager>=2.20.0",
+    "google-cloud-tasks>=2.16.0",  # backfill fan-out queue (api/pipelines POST /backfills)
 ]
 
 [dependency-groups]

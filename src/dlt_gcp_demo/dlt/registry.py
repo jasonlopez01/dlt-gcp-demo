@@ -16,9 +16,12 @@ from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_expo
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
 from dlt_gcp_demo.dlt.base import (
+    BackfillResult,
+    LoadWindow,
     PipelineRunResult,
     PipelineSpec,
     RunParams,
+    chunk_window,
     dataset_name,
     resolve_destination,
     resolve_staging,
@@ -43,6 +46,7 @@ __all__ = [
     "UnknownResourceError",
     "get_spec",
     "list_pipelines",
+    "run_backfill",
     "run_pipeline",
 ]
 
@@ -212,6 +216,64 @@ def run_pipeline(name: str, params: RunParams = RunParams()) -> PipelineRunResul
 
     with pipeline_run_lock(name):
         return _run_locked(spec, params)
+
+
+def run_backfill(
+    name: str,
+    window: LoadWindow,
+    chunk_days: int | None = None,
+    row_limit: int | None = None,
+) -> BackfillResult:
+    """Backfill a pipeline over `window`, split into sequential chunks.
+
+    The window is divided into consecutive sub-windows of `chunk_days` days (defaulting to the
+    pipeline's `backfill_chunk_days`; 0 = the whole window in one run) and each is run in turn via
+    `run_pipeline`. Chunks are independent and merge-idempotent, so a failed chunk is recorded and
+    the rest still run; re-running the backfill safely fills any gaps. Running the chunks
+    sequentially (rather than in parallel) keeps each within the per-pipeline run lock, avoiding the
+    concurrent-state corruption that parallel same-pipeline runs cause.
+
+    Raises UnknownPipelineError for unknown names and NotBackfillableError for non-incremental
+    pipelines (validated up front). Per-chunk failures are collected, not raised.
+    """
+    spec = get_spec(name)
+    if not spec.incremental:
+        raise NotBackfillableError(name)
+    resolved_days = spec.backfill_chunk_days if chunk_days is None else chunk_days
+    chunks = chunk_window(window, resolved_days)
+    logger.info(
+        "backfill start",
+        pipeline=name,
+        chunks=len(chunks),
+        chunk_days=resolved_days,
+        start=str(window.start),
+        end=str(window.end),
+    )
+
+    results: list[PipelineRunResult] = []
+    failures: dict[str, str] = {}
+    for chunk in chunks:
+        label = f"{chunk.start}..{chunk.end or 'now'}"
+        try:
+            results.append(run_pipeline(name, RunParams(window=chunk, row_limit=row_limit)))
+            logger.info("backfill chunk loaded", pipeline=name, chunk=label)
+        except Exception as exc:  # one bad chunk shouldn't abandon the rest; report and continue
+            failures[label] = str(exc)
+            logger.error("backfill chunk failed", pipeline=name, chunk=label, error=str(exc))
+
+    return BackfillResult(
+        pipeline_name=name,
+        window_start=window.start,
+        window_end=window.end,
+        chunk_days=resolved_days,
+        chunks_planned=len(chunks),
+        chunks_succeeded=len(results),
+        chunks_failed=len(failures),
+        total_rows=sum(sum(r.row_counts.values()) for r in results),
+        total_duration_sec=sum(r.duration_sec for r in results),
+        chunk_results=results,
+        failures=failures,
+    )
 
 
 def _run_locked(spec: PipelineSpec, params: RunParams) -> PipelineRunResult:

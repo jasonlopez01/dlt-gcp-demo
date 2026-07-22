@@ -85,6 +85,13 @@ endif
 	bash ./scripts/deploy_cloud_run_job.sh $(DEPLOY_CONFIG)
 
 
+create-tasks-queue: ## Create/update the Cloud Tasks backfill queue (DEPLOY_CONFIG=<file>)
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make create-tasks-queue DEPLOY_CONFIG=stage.deploy.env)
+endif
+	bash ./scripts/create_cloud_tasks_queue.sh $(DEPLOY_CONFIG)
+
+
 # ── Pipelines ─────────────────────────────────────────────────────────────────
 
 # Pipelines run through the CLI (registry-backed), addressed by their short name:

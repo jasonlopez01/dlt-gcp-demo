@@ -53,6 +53,8 @@ APP_CONFIG_FILE=stage.env make start-api
 
 **Pipeline source conventions.** All HTTP calls go through `dlt/http_client.request_json` (shared retry/backoff/429 policy); sources only write their pagination shape. Incremental resources wrap a `fetch(start, end)` generator in `base.incremental_rows`, which owns the cursor lifecycle (state key, lookback, backfill windows, row-cap-safe commits); do not hand-roll cursor state. Backfill windows are inclusive date ranges (whole days). Sources never take a `row_limit` parameter; the runner applies caps with `source.add_limit`. Validation is post-load only: `PipelineSpec.validate_fn(pipeline, row_counts)` raises on failure.
 
+**Backfills.** `run <name> --start/--end` loads one window in a single run; `backfill <name> --start/--end [--chunk-days N]` splits it into sequential sub-windows via `base.chunk_window` + `registry.run_backfill` (chunk size from `PipelineSpec.backfill_chunk_days`, overridable). Chunks run one at a time on purpose: parallel same-pipeline runs corrupt dlt's shared state (why `pipeline_run_lock` exists), so distribution is a gated follow-up. The API's `POST /backfills` fans chunks out over Cloud Tasks (concurrency=1) so no long HTTP connection is held; it's 503 until `CLOUD_TASKS_QUEUE` is configured (`make create-tasks-queue`).
+
 **Keep documentation in sync.** When making changes that affect functionality or interfaces (API request/responses, CLI flags, MCP tools, Python version support, make targets, project layout), update `README.md` and `AGENTS.md` to match. The Prerequisites, Usage, and Development sections of `README.md` and the Commands table in `AGENTS.md` are the primary places to check.
 
 

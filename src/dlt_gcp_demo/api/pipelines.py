@@ -9,20 +9,22 @@ concurrency=1 (one run per instance) and the 60-minute max request timeout.
 
 import json
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
-from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
+from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, chunk_window, parse_window
 from dlt_gcp_demo.dlt.registry import (
     ConcurrentRunError,
     NotBackfillableError,
     UnknownPipelineError,
     UnknownResourceError,
+    get_spec,
     list_pipelines,
     run_pipeline,
 )
+from dlt_gcp_demo.utils.cloud_tasks import enqueue_http_task
 
 logger = get_logger(__name__)
 
@@ -83,3 +85,61 @@ def create_run(
     # Also log the result as structured fields so it lands in Cloud Logging (jsonPayload).
     logger.info("pipeline run result", **json.loads(result.model_dump_json()))
     return result
+
+
+class BackfillEnqueued(BaseModel):
+    """Response for an enqueued backfill: the chunk plan handed off to Cloud Tasks."""
+
+    pipeline: str = Field(description="Pipeline being backfilled.")
+    chunks_enqueued: int = Field(description="Number of chunk tasks enqueued.")
+    chunk_days: int = Field(description="Days per chunk (0 = the whole window in one task).")
+    windows: list[str] = Field(description="Chunk windows enqueued, as 'start..end'.")
+    queue: str = Field(description="Cloud Tasks queue the chunks were enqueued to.")
+
+
+@router.post("/{name}/backfills", response_model=BackfillEnqueued, status_code=202)
+def create_backfill(
+    name: str,
+    request: Request,
+    start: str,
+    end: str | None = None,
+    chunk_days: int | None = None,
+) -> BackfillEnqueued:
+    """Fan a backfill out over Cloud Tasks: one task per chunk, each a POST to /runs. Returns 202.
+
+    Async by design: chunks run across short service invocations, so no single long HTTP connection
+    is held (the fix for long backfills via the service). The queue's concurrency keeps
+    same-pipeline chunks sequential and lock-safe. 404 unknown pipeline; 422 non-incremental or bad
+    window; 503 when Cloud Tasks isn't configured. `start` is required; `chunk_days` overrides the
+    pipeline's `backfill_chunk_days`.
+    """
+    if not (APP_CONFIG.CLOUD_TASKS_QUEUE and APP_CONFIG.CLOUD_TASKS_LOCATION):
+        raise HTTPException(status_code=503, detail="Backfill fan-out is not configured (CLOUD_TASKS_QUEUE unset).")
+    try:
+        spec = get_spec(name)
+    except UnknownPipelineError as exc:
+        raise HTTPException(status_code=404, detail=f"Unknown pipeline '{exc.name}'. Available: {exc.available}")
+    if not spec.incremental:
+        raise HTTPException(status_code=422, detail=str(NotBackfillableError(name)))
+    try:
+        window = parse_window(start, end)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    assert window is not None  # start is a required query param, so parse_window returns a window
+
+    resolved_days = spec.backfill_chunk_days if chunk_days is None else chunk_days
+    chunks = chunk_window(window, resolved_days)
+    base = (APP_CONFIG.SERVICE_BASE_URL or str(request.base_url)).rstrip("/")
+    windows = []
+    for chunk in chunks:
+        q = f"full=true&start={chunk.start}" + (f"&end={chunk.end}" if chunk.end else "")
+        enqueue_http_task(f"{base}/api/pipelines/{name}/runs?{q}", oidc_audience=base)
+        windows.append(f"{chunk.start}..{chunk.end or 'now'}")
+    logger.info("backfill enqueued", pipeline=name, chunks=len(chunks), chunk_days=resolved_days)
+    return BackfillEnqueued(
+        pipeline=name,
+        chunks_enqueued=len(chunks),
+        chunk_days=resolved_days,
+        windows=windows,
+        queue=APP_CONFIG.CLOUD_TASKS_QUEUE,
+    )

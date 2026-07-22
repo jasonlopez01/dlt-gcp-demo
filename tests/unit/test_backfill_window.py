@@ -181,3 +181,79 @@ def test_shopify_backfill_does_not_regress_newer_cursor():
         rows = list(shopify._load_connection(shopify.ORDERS_QUERY, "orders", shopify._clean_order, window))
     assert [r["updated_at"] for r in rows] == ["2024-01-02T00:00:00Z"]  # the old window was loaded
     assert state["last_updated_at"] == "2026-07-01T00:00:00Z"  # cursor NOT rewound
+
+
+########################################################
+# Test chunk_window (splitting a backfill window into sub-windows)
+########################################################
+
+
+def test_chunk_window_splits_inclusive():
+    from dlt_gcp_demo.dlt.base import chunk_window
+
+    chunks = chunk_window(LoadWindow(date(2024, 1, 1), date(2024, 1, 20)), 7)
+    assert [(c.start, c.end) for c in chunks] == [
+        (date(2024, 1, 1), date(2024, 1, 7)),
+        (date(2024, 1, 8), date(2024, 1, 14)),
+        (date(2024, 1, 15), date(2024, 1, 20)),  # remainder chunk
+    ]
+
+
+def test_chunk_window_single_when_fits_or_off():
+    from dlt_gcp_demo.dlt.base import chunk_window
+
+    w = LoadWindow(date(2024, 1, 1), date(2024, 1, 5))
+    assert chunk_window(w, 7) == [w]  # span already fits one chunk
+    assert chunk_window(w, 0) == [w]  # chunking off
+    assert chunk_window(w, -1) == [w]
+    open_w = LoadWindow(date(2024, 1, 1), None)
+    assert chunk_window(open_w, 7) == [open_w]  # open end can't be split
+    day = LoadWindow(date(2024, 1, 1), date(2024, 1, 1))
+    assert chunk_window(day, 7) == [day]  # single day
+
+
+########################################################
+# Test API POST /backfills (Cloud Tasks fan-out; enqueue mocked)
+########################################################
+
+
+def test_api_backfill_disabled_returns_503():
+    # local.env has no CLOUD_TASKS_QUEUE, so the endpoint is disabled
+    resp = client.post("/api/pipelines/weather_history/backfills", params={"start": "2024-01-01", "end": "2024-01-10"})
+    assert resp.status_code == 503
+
+
+def _enable_tasks(monkeypatch):
+    from dlt_gcp_demo.config.app_config import APP_CONFIG
+
+    monkeypatch.setattr(APP_CONFIG, "CLOUD_TASKS_QUEUE", "dlt-backfill")
+    monkeypatch.setattr(APP_CONFIG, "CLOUD_TASKS_LOCATION", "us-west1")
+
+
+def test_api_backfill_enqueues_one_task_per_chunk(monkeypatch):
+    _enable_tasks(monkeypatch)
+    with patch("dlt_gcp_demo.api.pipelines.enqueue_http_task") as enq:
+        resp = client.post(
+            "/api/pipelines/weather_history/backfills",
+            params={"start": "2024-01-01", "end": "2024-01-20", "chunk_days": 7},
+        )
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["chunks_enqueued"] == 3 and body["chunk_days"] == 7 and body["queue"] == "dlt-backfill"
+    assert enq.call_count == 3  # one task per chunk
+    urls = [c.args[0] for c in enq.call_args_list]
+    assert all("/api/pipelines/weather_history/runs?" in u for u in urls)
+    assert "start=2024-01-01" in urls[0] and "end=2024-01-07" in urls[0]
+
+
+def test_api_backfill_unknown_pipeline_404(monkeypatch):
+    _enable_tasks(monkeypatch)
+    resp = client.post("/api/pipelines/does-not-exist/backfills", params={"start": "2024-01-01"})
+    assert resp.status_code == 404
+
+
+def test_api_backfill_non_incremental_422(monkeypatch):
+    _enable_tasks(monkeypatch)
+    resp = client.post("/api/pipelines/pokemon/backfills", params={"start": "2024-01-01"})
+    assert resp.status_code == 422
+    assert "not backfillable" in resp.json()["detail"].lower()

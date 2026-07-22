@@ -8,7 +8,7 @@ from rich.table import Table
 
 from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.logging_config import get_logger
-from dlt_gcp_demo.dlt.base import PipelineRunResult, RunParams, parse_window
+from dlt_gcp_demo.dlt.base import BackfillResult, PipelineRunResult, RunParams, parse_window
 from dlt_gcp_demo.dlt.registry import (
     ConcurrentRunError,
     NotBackfillableError,
@@ -16,6 +16,7 @@ from dlt_gcp_demo.dlt.registry import (
     UnknownResourceError,
     get_spec,
     list_pipelines,
+    run_backfill,
     run_pipeline,
 )
 
@@ -108,6 +109,69 @@ def run(
         typer.echo(result.model_dump_json())
     else:
         _render_run_result(result)
+
+
+def _render_backfill_result(result: BackfillResult) -> None:
+    """Print a chunked-backfill summary + any failed chunks as a rich table."""
+    end = result.window_end.isoformat() if result.window_end else "now"
+    status = "[green]ok[/green]" if not result.chunks_failed else f"[red]{result.chunks_failed} failed[/red]"
+    console.print(
+        f"[bold]{result.pipeline_name}[/bold] backfill {result.window_start.isoformat()} → {end} "
+        f"(chunk_days={result.chunk_days}, {result.chunks_succeeded}/{result.chunks_planned} chunks {status}, "
+        f"{result.total_rows} rows, {round(result.total_duration_sec, 1)}s)"
+    )
+    if result.failures:
+        table = Table("Failed chunk", "Error")
+        for win, err in result.failures.items():
+            table.add_row(win, err)
+        console.print(table)
+
+
+@app.command()
+def backfill(
+    name: str = typer.Argument(help="Pipeline name to backfill (incremental pipelines only)."),
+    start: str = typer.Option(..., "--start", help="Backfill window start date 'YYYY-MM-DD' (inclusive)."),
+    end: str | None = typer.Option(
+        None, "--end", help="Backfill window end date 'YYYY-MM-DD' (inclusive). Default: source's natural end (now)."
+    ),
+    chunk_days: int | None = typer.Option(
+        None, "--chunk-days", help="Days per chunk; overrides the pipeline default (0 = whole window in one run)."
+    ),
+    row_limit: int | None = typer.Option(None, "--row-limit", help="Cap each resource to N records per chunk."),
+    output: str = typer.Option(
+        "table", "--output", help="Result format: 'table' (human) or 'json' (a BackfillResult line)."
+    ),
+) -> None:
+    """Backfill an incremental pipeline over a date window, split into sequential chunks.
+
+    The window is divided into sub-windows of --chunk-days (or the pipeline's configured default),
+    each loaded in turn — bounding per-chunk memory/time and making big backfills resumable. Chunks
+    merge-idempotently, so re-running safely fills any gaps a failed chunk left. Exits non-zero if
+    any chunk failed.
+    """
+    try:
+        window = parse_window(start, end)
+    except ValueError as exc:
+        logger.error("invalid backfill window", pipeline=name, error=str(exc))
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    assert window is not None  # start is required, so parse_window returns a window (never None)
+    try:
+        result = run_backfill(name, window, chunk_days=chunk_days, row_limit=row_limit)
+    except UnknownPipelineError as exc:
+        logger.error("unknown pipeline", pipeline=name)
+        console.print(f"[red]Unknown pipeline '{name}'.[/red] Available: {exc.available}")
+        raise typer.Exit(code=1)
+    except NotBackfillableError as exc:
+        logger.error("pipeline not backfillable", pipeline=name)
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    if output == "json":
+        typer.echo(result.model_dump_json())
+    else:
+        _render_backfill_result(result)
+    if result.chunks_failed:
+        raise typer.Exit(code=1)  # partial failure — surface it to schedulers/operators
 
 
 @app.command("list-pipelines")

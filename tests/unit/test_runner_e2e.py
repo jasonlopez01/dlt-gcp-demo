@@ -295,3 +295,101 @@ def test_concurrent_run_rejected_by_lock(pipelines_dir, monkeypatch):
             registry.run_pipeline("e2e_lock")
     # released: the pipeline runs normally again
     assert registry.run_pipeline("e2e_lock").row_counts == {"items": 1}
+
+
+# ── chunked backfill (run_backfill) ──
+
+
+def _windowed_spec(name: str, rows: list[dict]):
+    """Incremental merge spec whose fetch honors BOTH window ends, so chunks partition cleanly.
+
+    rows: [{id, ts (ISO), value}]. Unlike `_incremental_spec` (updated_since-style, start-only),
+    this filters start <= ts <= end so a chunk loads exactly its sub-window — lets the backfill
+    tests assert chunked == single-window.
+    """
+
+    @dlt.resource(name="events", write_disposition="merge", primary_key="id")
+    def events(window=None):
+        def fetch(start, end):
+            return iter([r for r in rows if start <= parse_datetime(r["ts"]) <= end])
+
+        yield from incremental_rows(
+            fetch,
+            cursor_from_row=lambda r: r["ts"],
+            default_start=parse_datetime("2024-01-01"),
+            lookback_days=0,
+            window=window,
+            state_key="last_ts",
+        )
+
+    @dlt.source
+    def src(window=None):
+        yield events(window=window)
+
+    return PipelineSpec(
+        name=name,
+        description="e2e backfill test",
+        source=lambda p: src(window=p.window),
+        pipeline_name=name,
+        db_name=f"{name}.duckdb",
+        refresh=None,
+        incremental=True,
+    )
+
+
+def _ten_days():
+    return [{"id": i, "ts": f"2024-01-{i:02d}T00:00:00Z", "value": 1} for i in range(1, 11)]
+
+
+def test_backfill_chunked_equals_single_window(pipelines_dir, monkeypatch):
+    from datetime import date
+
+    from dlt_gcp_demo.dlt.base import LoadWindow
+
+    monkeypatch.setitem(registry.REGISTRY, "e2e_bf", _windowed_spec("e2e_bf", _ten_days()))
+    window = LoadWindow(date(2024, 1, 1), date(2024, 1, 10))
+    result = registry.run_backfill("e2e_bf", window, chunk_days=3)
+    # 10 days / 3 -> 4 chunks (3+3+3+1), loading all 10 rows exactly once
+    assert result.chunks_planned == 4
+    assert result.chunks_succeeded == 4
+    assert result.chunks_failed == 0
+    assert result.total_rows == 10
+    assert _count("e2e_bf", "events") == 10
+    assert _stored_cursor("e2e_bf", "last_ts") == "2024-01-10T00:00:00Z"
+
+
+def test_backfill_rerun_is_idempotent(pipelines_dir, monkeypatch):
+    from datetime import date
+
+    from dlt_gcp_demo.dlt.base import LoadWindow
+
+    monkeypatch.setitem(registry.REGISTRY, "e2e_bf_idem", _windowed_spec("e2e_bf_idem", _ten_days()))
+    window = LoadWindow(date(2024, 1, 1), date(2024, 1, 10))
+    registry.run_backfill("e2e_bf_idem", window, chunk_days=4)
+    registry.run_backfill("e2e_bf_idem", window, chunk_days=4)  # re-run
+    assert _count("e2e_bf_idem", "events") == 10  # merge: no duplicates
+
+
+def test_backfill_order_insensitive(pipelines_dir, monkeypatch):
+    # chunks run in reverse order (as a distributed/out-of-order dispatch might) -> same final
+    # state: all rows loaded once, cursor at the global max (never regressed by an older chunk).
+    from datetime import date
+
+    from dlt_gcp_demo.dlt.base import LoadWindow, chunk_window
+
+    monkeypatch.setitem(registry.REGISTRY, "e2e_bf_ord", _windowed_spec("e2e_bf_ord", _ten_days()))
+    chunks = chunk_window(LoadWindow(date(2024, 1, 1), date(2024, 1, 10)), 3)
+    for chunk in reversed(chunks):
+        registry.run_pipeline("e2e_bf_ord", RunParams(window=chunk))
+    assert _count("e2e_bf_ord", "events") == 10
+    assert _stored_cursor("e2e_bf_ord", "last_ts") == "2024-01-10T00:00:00Z"
+
+
+def test_backfill_non_incremental_rejected(pipelines_dir, monkeypatch):
+    from datetime import date
+
+    from dlt_gcp_demo.dlt.base import LoadWindow
+
+    monkeypatch.setitem(registry.REGISTRY, "e2e_bf_ref", _make_spec("e2e_bf_ref", [{"id": 1}]))  # incremental=False
+    with pytest.raises(registry.NotBackfillableError):
+        registry.run_backfill("e2e_bf_ref", LoadWindow(date(2024, 1, 1), date(2024, 1, 5)))
