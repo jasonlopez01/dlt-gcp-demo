@@ -22,7 +22,11 @@ PROJECT_ROOT="$(dirname "${SCRIPT_DIR}")"
 source "${PROJECT_ROOT}/deploy_configs/${DEPLOY_CONFIG_FILENAME}"           # GCP_PROJECT, GCP_REGION, APP_CONFIG
 source "${PROJECT_ROOT}/src/dlt_gcp_demo/config/app_configs/${APP_CONFIG}"  # CLOUD_TASKS_QUEUE, CLOUD_TASKS_LOCATION
 
-QUEUE="${CLOUD_TASKS_QUEUE:?"CLOUD_TASKS_QUEUE not set in ${APP_CONFIG}"}"
+# Queue name: use the app config's CLOUD_TASKS_QUEUE when set (uncommented), else derive it from
+# APP_ENV so the queue can be created BEFORE the config is enabled (avoids the chicken-and-egg where
+# the create step needs the name but the name is commented out until after enabling). The default
+# matches the commented example in the app config.
+QUEUE="${CLOUD_TASKS_QUEUE:-dlt-backfill-${APP_ENV}}"
 LOCATION="${CLOUD_TASKS_LOCATION:-${GCP_REGION}}"
 
 if gcloud tasks queues describe "${QUEUE}" --location="${LOCATION}" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
@@ -42,3 +46,5 @@ gcloud tasks queues "${ACTION}" "${QUEUE}" \
     --max-backoff=300s
 
 echo "Done. Queue '${QUEUE}' ready."
+echo "To enable the endpoint: set CLOUD_TASKS_QUEUE=\"${QUEUE}\" in ${APP_CONFIG}, grant the OIDC SA"
+echo "roles/run.invoker on the service, and redeploy."
