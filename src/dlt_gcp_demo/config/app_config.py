@@ -60,9 +60,11 @@ class AppConfigModel(BaseSettings):
         "DATA_WRITER__BUFFER_MAX_ITEMS env var still overrides this (dlt resolves env first).",
     )
     PIPELINE_EXTRACT_WORKERS: int | None = Field(
-        default=None,
-        description="Thread-pool size for extracting `parallelized=True` resources concurrently "
-        "(e.g. pokemon's catalogs). None = dlt default (5). Lower it to reduce concurrent requests "
+        default=3,
+        description="Thread-pool size for extracting a source's resources concurrently (when "
+        "PipelineSpec.parallelize is on). Default 3: covers the 3-resource sources fully and caps "
+        "pokemon's 6 catalogs at 3 concurrent (most of the speedup, less rate-limit pressure than "
+        "dlt's default of 5) and easier on a 1-vCPU instance. Lower it to reduce concurrent requests "
         "to a rate-limited source or to cap peak memory (more concurrent resources = more buffers).",
     )
     # BigQuery settings — only used when PIPELINE_DESTINATION=bigquery

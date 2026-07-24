@@ -64,14 +64,14 @@ def _detail_rows(path: str) -> Iterator[dict]:
 def pokemon_source():
     for path, table_name in POKEAPI_RESOURCES:
         name = table_name or path.replace("-", "_")
+        # The catalogs extract concurrently via the runner's central parallelize policy
+        # (PipelineSpec.parallelize, on by default); within a catalog the detail fetches stay
+        # sequential, so concurrency stays bounded on the rate-limited PokeAPI.
         yield dlt.resource(
             _detail_rows(path),
             name=name,
             write_disposition="replace",
             max_table_nesting=0,  # keep nested payloads as JSON columns (loaded via jsonl staging)
-            parallelized=True,  # extract the catalogs concurrently (pokemon + species dominate and
-            # otherwise run back-to-back); concurrency is bounded by extract.workers so we don't
-            # flood the rate-limited PokeAPI. Within a catalog the detail fetches stay sequential.
         )
 
 

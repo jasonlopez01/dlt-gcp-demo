@@ -290,6 +290,14 @@ class PipelineSpec(BaseModel):
         "one run). A `--chunk-days` on the backfill overrides it. Only meaningful for incremental "
         "pipelines; bounds per-chunk memory/time and makes big backfills resumable.",
     )
+    parallelize: bool = Field(
+        default=True,
+        description="Extract this source's independent resources concurrently (thread pool sized by "
+        "PIPELINE_EXTRACT_WORKERS). Default on: resources are independent by design, so a "
+        "multi-resource source overlaps instead of running back-to-back; single-resource sources are "
+        "unaffected. Set False only when concurrency hurts (e.g. resources that share a strict "
+        "rate-limit bucket, where parallel requests just add backoff).",
+    )
     # TODO: run a parquet-vs-jsonl staged-load speed/cost comparison on a large pipeline; if the
     # parquet win is marginal, standardize on jsonl and delete this knob.
     loader_file_format: str = Field(

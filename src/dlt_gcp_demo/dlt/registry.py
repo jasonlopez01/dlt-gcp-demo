@@ -107,15 +107,21 @@ def _run_steps(
 
 
 def _build_source(spec: PipelineSpec, params: RunParams) -> object:
-    """Build the pipeline's source for this run: narrow to `params.resources`, apply the row cap.
+    """Build the pipeline's source for this run: narrow to `params.resources`, mark it parallel,
+    apply the row cap.
 
-    `add_limit` caps each resource to row_limit records by closing its generator at the cap, so
-    sources never see the limit (incremental cursors still commit for the rows actually yielded;
-    see `incremental_rows`).
+    Central parallelism policy: `spec.parallelize` (default True) runs the source's independent
+    resources concurrently in a thread pool (sized by PIPELINE_EXTRACT_WORKERS). `.parallelize()`
+    only wraps generator-based resources and silently skips the rest, so single-resource sources
+    are effectively no-ops. Applied after `with_resources` (so only selected resources parallelize)
+    and before `add_limit` (which caps each resource by closing its generator at the cap; incremental
+    cursors still commit for the rows actually yielded — see `incremental_rows`).
     """
     source = spec.source(params)
     if params.resources:
         source = source.with_resources(*params.resources)
+    if spec.parallelize:
+        source = source.parallelize()
     if params.row_limit:
         source = source.add_limit(params.row_limit)
     return source
@@ -285,8 +291,8 @@ def _run_locked(spec: PipelineSpec, params: RunParams) -> PipelineRunResult:
         # and a DATA_WRITER__BUFFER_MAX_ITEMS env var still wins (dlt resolves env first).
         dlt.config["data_writer.buffer_max_items"] = APP_CONFIG.PIPELINE_BUFFER_MAX_ITEMS
     if APP_CONFIG.PIPELINE_EXTRACT_WORKERS:
-        # Concurrency for `parallelized=True` resources (e.g. pokemon's catalogs). Lower it to ease
-        # off a rate-limited source or to cap peak memory (concurrent resources = concurrent buffers).
+        # Thread-pool size for the source's parallel resource extraction (spec.parallelize, applied
+        # in _build_source). Lower it to ease off a rate-limited source or cap peak memory.
         dlt.config["extract.workers"] = APP_CONFIG.PIPELINE_EXTRACT_WORKERS
     staging = resolve_staging()  # GCS staging for BigQuery when configured, else None
     pipeline = dlt.pipeline(

@@ -444,3 +444,27 @@ def test_parallelized_incremental_resources_track_cursors_independently(pipeline
     # each cursor advanced to its OWN resource's max — not swapped or cross-contaminated
     assert _stored_cursor("e2e_par", "cursor_a") == "2024-01-05T00:00:00Z"
     assert _stored_cursor("e2e_par", "cursor_b") == "2024-02-03T00:00:00Z"
+
+
+def test_parallelize_flag_controls_source_parallelization(pipelines_dir, monkeypatch):
+    # The central policy: _build_source calls source.parallelize() iff spec.parallelize is on.
+    from unittest.mock import MagicMock
+
+    from dlt_gcp_demo.dlt.base import RunParams as RP
+
+    for flag, expect_called in [(True, True), (False, False)]:
+        fake_source = MagicMock()
+        fake_source.parallelize.return_value = fake_source
+        spec = _make_spec("e2e_par_flag", [{"id": 1}], parallelize=flag)
+        object.__setattr__(spec, "source", lambda p: fake_source)  # spec is frozen
+        registry._build_source(spec, RP())
+        assert fake_source.parallelize.called is expect_called
+
+
+def test_parallelize_false_still_loads_correctly(pipelines_dir, monkeypatch):
+    # a sequential (parallelize=False) pipeline loads the same data
+    spec = _make_spec("e2e_seq", [{"id": 1}, {"id": 2}], parallelize=False)
+    monkeypatch.setitem(registry.REGISTRY, "e2e_seq", spec)
+    result = registry.run_pipeline("e2e_seq")
+    assert result.row_counts == {"items": 2}
+    assert _count("e2e_seq", "items") == 2
