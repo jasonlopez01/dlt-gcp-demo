@@ -92,6 +92,13 @@ endif
 	bash ./scripts/create_cloud_tasks_queue.sh $(DEPLOY_CONFIG)
 
 
+create-staging-bucket: ## Create/update the GCS staging bucket (DEPLOY_CONFIG=<file>)
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make create-staging-bucket DEPLOY_CONFIG=stage.deploy.env)
+endif
+	bash ./scripts/create_staging_bucket.sh $(DEPLOY_CONFIG)
+
+
 # ── Pipelines ─────────────────────────────────────────────────────────────────
 
 # Pipelines run through the CLI (registry-backed), addressed by their short name:
