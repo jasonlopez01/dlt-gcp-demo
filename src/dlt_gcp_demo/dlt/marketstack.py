@@ -108,17 +108,17 @@ def _clean_dividend(r: dict) -> dict:
     return {"symbol": r["symbol"], "date": r["date"][:10], "dividend": r.get("dividend")}
 
 
-@dlt.resource(name="stock_eod", write_disposition="merge", primary_key=("symbol", "date"))
+@dlt.resource(name="stock_eod", write_disposition="merge", primary_key=("symbol", "date"), parallelized=True)
 def stock_eod(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental_by_date("eod", EOD_BACKFILL_DAYS, _clean_eod, window)
 
 
-@dlt.resource(name="stock_splits", write_disposition="merge", primary_key=("symbol", "date"))
+@dlt.resource(name="stock_splits", write_disposition="merge", primary_key=("symbol", "date"), parallelized=True)
 def stock_splits(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental_by_date("splits", SPLITS_BACKFILL_DAYS, _clean_split, window)
 
 
-@dlt.resource(name="stock_dividends", write_disposition="merge", primary_key=("symbol", "date"))
+@dlt.resource(name="stock_dividends", write_disposition="merge", primary_key=("symbol", "date"), parallelized=True)
 def stock_dividends(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental_by_date("dividends", DIVIDENDS_BACKFILL_DAYS, _clean_dividend, window)
 

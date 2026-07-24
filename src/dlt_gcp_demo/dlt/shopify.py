@@ -220,17 +220,17 @@ def _clean_customer(n: dict) -> dict:
     }
 
 
-@dlt.resource(name="shopify_orders", write_disposition="merge", primary_key="id")
+@dlt.resource(name="shopify_orders", write_disposition="merge", primary_key="id", parallelized=True)
 def shopify_orders(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _load_connection(ORDERS_QUERY, "orders", _clean_order, window)
 
 
-@dlt.resource(name="shopify_products", write_disposition="merge", primary_key="id")
+@dlt.resource(name="shopify_products", write_disposition="merge", primary_key="id", parallelized=True)
 def shopify_products(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _load_connection(PRODUCTS_QUERY, "products", _clean_product, window)
 
 
-@dlt.resource(name="shopify_customers", write_disposition="merge", primary_key="id")
+@dlt.resource(name="shopify_customers", write_disposition="merge", primary_key="id", parallelized=True)
 def shopify_customers(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _load_connection(CUSTOMERS_QUERY, "customers", _clean_customer, window)
 

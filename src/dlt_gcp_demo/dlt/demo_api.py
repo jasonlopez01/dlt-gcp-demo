@@ -108,17 +108,17 @@ def _incremental(resource: str, window: LoadWindow | None) -> Iterator[dict]:
     )
 
 
-@dlt.resource(name="users", write_disposition="merge", primary_key="id")
+@dlt.resource(name="users", write_disposition="merge", primary_key="id", parallelized=True)
 def users(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental("users", window)
 
 
-@dlt.resource(name="orders", write_disposition="merge", primary_key="id")
+@dlt.resource(name="orders", write_disposition="merge", primary_key="id", parallelized=True)
 def orders(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental("orders", window)
 
 
-@dlt.resource(name="products", write_disposition="merge", primary_key="id")
+@dlt.resource(name="products", write_disposition="merge", primary_key="id", parallelized=True)
 def products(window: LoadWindow | None = None) -> Iterator[dict]:
     yield from _incremental("products", window)
 

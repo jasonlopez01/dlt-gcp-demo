@@ -284,6 +284,10 @@ def _run_locked(spec: PipelineSpec, params: RunParams) -> PipelineRunResult:
         # dlt.config is process-global, which is safe here: runs never overlap (the run lock),
         # and a DATA_WRITER__BUFFER_MAX_ITEMS env var still wins (dlt resolves env first).
         dlt.config["data_writer.buffer_max_items"] = APP_CONFIG.PIPELINE_BUFFER_MAX_ITEMS
+    if APP_CONFIG.PIPELINE_EXTRACT_WORKERS:
+        # Concurrency for `parallelized=True` resources (e.g. pokemon's catalogs). Lower it to ease
+        # off a rate-limited source or to cap peak memory (concurrent resources = concurrent buffers).
+        dlt.config["extract.workers"] = APP_CONFIG.PIPELINE_EXTRACT_WORKERS
     staging = resolve_staging()  # GCS staging for BigQuery when configured, else None
     pipeline = dlt.pipeline(
         pipeline_name=spec.pipeline_name,

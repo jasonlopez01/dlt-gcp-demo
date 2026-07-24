@@ -59,6 +59,12 @@ class AppConfigModel(BaseSettings):
         "bounds peak memory on fat-row catalogs. None = dlt default (5000). A "
         "DATA_WRITER__BUFFER_MAX_ITEMS env var still overrides this (dlt resolves env first).",
     )
+    PIPELINE_EXTRACT_WORKERS: int | None = Field(
+        default=None,
+        description="Thread-pool size for extracting `parallelized=True` resources concurrently "
+        "(e.g. pokemon's catalogs). None = dlt default (5). Lower it to reduce concurrent requests "
+        "to a rate-limited source or to cap peak memory (more concurrent resources = more buffers).",
+    )
     # BigQuery settings — only used when PIPELINE_DESTINATION=bigquery
     BIGQUERY_PROJECT: str | None = Field(
         default=None, description="GCP project for BigQuery. Falls back to the deployed project (GCP_ENV_DATA)."

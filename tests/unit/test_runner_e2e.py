@@ -393,3 +393,54 @@ def test_backfill_non_incremental_rejected(pipelines_dir, monkeypatch):
     monkeypatch.setitem(registry.REGISTRY, "e2e_bf_ref", _make_spec("e2e_bf_ref", [{"id": 1}]))  # incremental=False
     with pytest.raises(registry.NotBackfillableError):
         registry.run_backfill("e2e_bf_ref", LoadWindow(date(2024, 1, 1), date(2024, 1, 5)))
+
+
+def _parallel_incremental_spec(name: str):
+    """Two independent incremental merge resources, both parallelized, each with its own cursor.
+
+    Validates that dlt.current.resource_state() stays correctly scoped per-resource when the
+    resources extract concurrently (parallelized=True) — i.e. cursors don't cross-contaminate.
+    """
+    rows_a = [{"id": f"a{i}", "ts": f"2024-01-{i:02d}T00:00:00Z"} for i in range(1, 6)]  # Jan 1..5
+    rows_b = [{"id": f"b{i}", "ts": f"2024-02-{i:02d}T00:00:00Z"} for i in range(1, 4)]  # Feb 1..3
+
+    def _res(rows, key):
+        def gen(window=None):
+            yield from incremental_rows(
+                lambda start, end: iter([r for r in rows if start <= parse_datetime(r["ts"]) <= end]),
+                cursor_from_row=lambda r: r["ts"],
+                default_start=parse_datetime("2024-01-01"),
+                window=window,
+                state_key=key,
+            )
+
+        return gen
+
+    a = dlt.resource(_res(rows_a, "cursor_a"), name="a", write_disposition="merge", primary_key="id", parallelized=True)
+    b = dlt.resource(_res(rows_b, "cursor_b"), name="b", write_disposition="merge", primary_key="id", parallelized=True)
+
+    @dlt.source
+    def src(window=None):
+        yield a
+        yield b
+
+    return PipelineSpec(
+        name=name,
+        description="parallel incremental test",
+        source=lambda p: src(window=p.window),
+        pipeline_name=name,
+        db_name=f"{name}.duckdb",
+        refresh=None,
+        incremental=True,
+    )
+
+
+def test_parallelized_incremental_resources_track_cursors_independently(pipelines_dir, monkeypatch):
+    monkeypatch.setitem(registry.REGISTRY, "e2e_par", _parallel_incremental_spec("e2e_par"))
+    result = registry.run_pipeline("e2e_par")
+    assert result.row_counts == {"a": 5, "b": 3}  # both parallel resources loaded fully
+    assert _count("e2e_par", "a") == 5
+    assert _count("e2e_par", "b") == 3
+    # each cursor advanced to its OWN resource's max — not swapped or cross-contaminated
+    assert _stored_cursor("e2e_par", "cursor_a") == "2024-01-05T00:00:00Z"
+    assert _stored_cursor("e2e_par", "cursor_b") == "2024-02-03T00:00:00Z"

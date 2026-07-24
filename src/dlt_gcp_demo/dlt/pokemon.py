@@ -69,6 +69,9 @@ def pokemon_source():
             name=name,
             write_disposition="replace",
             max_table_nesting=0,  # keep nested payloads as JSON columns (loaded via jsonl staging)
+            parallelized=True,  # extract the catalogs concurrently (pokemon + species dominate and
+            # otherwise run back-to-back); concurrency is bounded by extract.workers so we don't
+            # flood the rate-limited PokeAPI. Within a catalog the detail fetches stay sequential.
         )
 
 
