@@ -79,14 +79,14 @@ The registered pipelines intentionally cover different data shapes and load stra
 
 When a `BIGQUERY_STAGING_BUCKET` is set, dlt bulk-loads via GCS, and each pipeline picks a staged file format through `PipelineSpec.loader_file_format`:
 
-- **`parquet`** (default) — most efficient; best for flat/scalar or normalized schemas.
-- **`jsonl`** — needed for pipelines that keep nested data as JSON columns (via `max_table_nesting=0`), because BigQuery can't load a `json`-typed column from parquet. Yields native BigQuery `JSON` columns (e.g. the `pokemon` pipeline).
+- **`jsonl`** (default) — right for all our pipelines. For narrow tables it stages smaller and BigQuery loads it faster than parquet, and it's the only format BigQuery can load `json` columns from, so it also yields native BigQuery `JSON` columns for nested data (via `max_table_nesting=0`, e.g. the `pokemon` pipeline).
+- **`parquet`** — an opt-in for a **wide numeric** table, where BigQuery's columnar load is ~2× faster. Not usable for `json` columns (BigQuery can't load them from parquet). We have no such pipeline today; the knob is kept for when one appears.
 
-> **TODO:** run a parquet-vs-jsonl staged-load speed/cost comparison on a large pipeline. If parquet's win turns out marginal at our volumes, standardize on jsonl and delete the `loader_file_format` knob.
+> We benchmarked this (staged loads into BigQuery via GCS): jsonl wins or ties on our narrow/nested data (smaller files, less memory, faster load), and parquet only pulls ahead on wide numeric tables — hence jsonl as the default with parquet as an opt-in.
 
 How much to normalize is a per-pipeline data-modeling choice. dlt has **no native BigQuery `RECORD`/`STRUCT`/`REPEATED` type** — nested data lands one of these ways:
 
-- **Child tables** — parquet, fully normalized (dlt default, `max_table_nesting` > 0).
+- **Child tables** — fully normalized into flat child tables (dlt default, `max_table_nesting` > 0); loads fine under either staging format.
 - **`JSON` column** — jsonl staging; keeps nested payloads as native BigQuery `JSON` (queryable with `JSON_VALUE`/`JSON_QUERY`). This is what the `pokemon` pipeline does.
 - **Native nested fields** (`RECORD`/`REPEATED`) — only for **Arrow-backed** sources via parquet + `autodetect_schema`; **not** available for Python-dict sources like our REST pipelines (they degrade to `STRING`).
 

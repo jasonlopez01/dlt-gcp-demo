@@ -133,8 +133,7 @@ pokemon_pipeline = PipelineSpec(
     pipeline_name="rest_api_pokemon",  # unchanged from the rest_api-era module: keeps local state/db continuity
     db_name="rest_api_pokemon.duckdb",
     refresh="drop_resources",
-    # jsonl for staged loads: resources keep nested objects (e.g. pokemon_species.color) as json
-    # columns via max_table_nesting=0, which BigQuery can't load from parquet.
-    loader_file_format="jsonl",
+    # Relies on the default jsonl staging: resources keep nested objects (e.g. pokemon_species.color)
+    # as json columns via max_table_nesting=0, which BigQuery can't load from parquet.
     validate_fn=validate_load_counts,
 )

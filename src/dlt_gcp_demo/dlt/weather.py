@@ -1,8 +1,8 @@
 """Open-Meteo weather pipelines: `weather_forecast` and `weather_history`.
 
 Open-Meteo returns parallel column arrays (a columnar time series) rather than list/detail
-records, so the resources zip the arrays into flat per-timestamp rows. The flat scalar schema
-loads efficiently as parquet.
+records, so the resources zip the arrays into flat per-timestamp rows (flat scalar schema, staged
+as jsonl by default).
 
 Two pipelines share the cities + transform but differ in freshness/load strategy:
 - `weather_forecast` — the next 7 days, which change every run. Each run appends the forecast

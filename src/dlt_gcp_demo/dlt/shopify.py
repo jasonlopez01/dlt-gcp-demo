@@ -250,6 +250,5 @@ shopify_pipeline = PipelineSpec(
     db_name="shopify.duckdb",
     refresh=None,  # incremental: preserve the updatedAt cursor + existing rows across runs
     incremental=True,  # timestamp cursor; backfillable via --start/--end (whole days)
-    # parquet (default): dlt normalizes order line items into a child table, so there are no
-    # json columns to force jsonl.
+    # default jsonl staging: order line items normalize into a child table (no json columns).
 )

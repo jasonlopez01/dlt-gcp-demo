@@ -7,7 +7,7 @@
   reference data, so it's a full replace.
 
 The Marketstack API key is resolved from GCP Secret Manager at run time (config holds the secret
-*id*, not the key). Flat scalar schemas -> parquet.
+*id*, not the key). Flat scalar schemas, staged as jsonl by default.
 """
 
 from collections.abc import Callable, Iterator

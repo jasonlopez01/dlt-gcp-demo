@@ -303,8 +303,8 @@ def _run_locked(spec: PipelineSpec, params: RunParams) -> PipelineRunResult:
         progress="log",
         staging=staging,
     )
-    # The staged-load file format is per-pipeline (spec.loader_file_format): parquet by default,
-    # jsonl for pipelines with json/nested columns (BigQuery can't load those from parquet).
+    # The staged-load file format is per-pipeline (spec.loader_file_format): jsonl by default
+    # (best for our narrow/nested pipelines), parquet as an opt-in for wide numeric tables.
     # Only applies when staging; None = dlt default otherwise.
     loader_file_format = spec.loader_file_format if staging else None
     # The _load_info audit table always has json columns (the nested LoadInfo object), which

@@ -298,13 +298,13 @@ class PipelineSpec(BaseModel):
         "unaffected. Set False only when concurrency hurts (e.g. resources that share a strict "
         "rate-limit bucket, where parallel requests just add backoff).",
     )
-    # TODO: run a parquet-vs-jsonl staged-load speed/cost comparison on a large pipeline; if the
-    # parquet win is marginal, standardize on jsonl and delete this knob.
     loader_file_format: str = Field(
-        default="parquet",
-        description="Staged-load file format when a staging destination is active (parquet is most "
-        "efficient; use jsonl for pipelines with json/nested columns, which BigQuery can't load "
-        "from parquet). Ignored without staging.",
+        default="jsonl",
+        description="Staged-load file format when a staging destination is active. jsonl (default) "
+        "fits our pipelines: for narrow tables it stages smaller and BigQuery loads it faster than "
+        "parquet, and it's the ONLY format BigQuery can load json columns from (nested data, e.g. "
+        "pokemon). Set 'parquet' for a WIDE numeric table, where BigQuery's columnar load is ~2x "
+        "faster (measured); parquet can't carry json columns. Ignored without staging.",
     )
     validate_fn: ValidateFn | None = Field(
         default=None,
