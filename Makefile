@@ -53,6 +53,13 @@ endif
 	bash ./scripts/execute_cloud_run_job.sh $(DEPLOY_CONFIG) $(ARGS)
 
 
+submit-batch: ## Submit a one-off Cloud Batch run of the CLI (DEPLOY_CONFIG=<file> ARGS="run <pipeline> ...")
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make submit-batch DEPLOY_CONFIG=stage.deploy.env ARGS="run pokemon --full")
+endif
+	bash ./scripts/submit_cloud_batch_job.sh $(DEPLOY_CONFIG) $(ARGS)
+
+
 # Usage:
 #   make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="--list"
 #   make invoke-api DEPLOY_CONFIG=stage.deploy.env ARGS="pokemon --full"
