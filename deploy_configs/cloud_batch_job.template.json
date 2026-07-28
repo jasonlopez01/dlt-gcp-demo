@@ -1,0 +1,29 @@
+{
+  "taskGroups": [
+    {
+      "taskCount": 1,
+      "parallelism": 1,
+      "taskSpec": {
+        "runnables": [
+          {
+            "container": { "imageUri": "${IMAGE}", "entrypoint": "${DLT_ENTRYPOINT}", "commands": ${CMD_JSON} },
+            "environment": { "variables": { "APP_CONFIG_FILE": "${APP_CONFIG}", "PYTHONUNBUFFERED": "1" } }
+          }
+        ],
+        "computeResource": { "cpuMilli": ${GCB_CPU_MILLI}, "memoryMib": ${GCB_MEMORY_MIB} },
+        "maxRetryCount": ${GCB_MAX_RETRY},
+        "maxRunDuration": "${GCB_TASK_TIMEOUT}"
+      }
+    }
+  ],
+  "allocationPolicy": {
+    "instances": [
+      {
+        "policy": { "machineType": "${GCB_MACHINE_TYPE}", "provisioningModel": "${GCB_PROVISIONING_MODEL}" },
+        "installOpsAgent": true
+      }
+    ],
+    "serviceAccount": { "email": "${SERVICE_ACCOUNT_EMAIL}" }
+  },
+  "logsPolicy": { "destination": "CLOUD_LOGGING" }
+}

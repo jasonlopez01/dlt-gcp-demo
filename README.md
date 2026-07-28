@@ -28,7 +28,6 @@ Run `make help` to see all available commands:
   deploy_gcrj     Deploy to Cloud Run Job (DEPLOY_CONFIG=<file>)
 ```
 
-
 ## 🦆 Pipelines
 
 dlt pipelines live in `src/dlt_gcp_demo/dlt/`. Each module declares a `PipelineSpec` (its `PIPELINE`); `registry.py` collects them and `run_pipeline` runs one by name. The CLI exposes this — running a pipeline goes through the registry, not a script file. Local pipeline state and the duckdb file land in `local_pipelines/` (configured via `APP_CONFIG.LOCAL_PIPELINES_DIR`).
@@ -60,16 +59,18 @@ All CLI commands address a pipeline by its short registry name (e.g. `pokemon`);
 
 The registered pipelines intentionally cover different data shapes and load strategies:
 
-| Pipeline | Source | Data | Load strategy |
-|---|---|---|---|
-| `pokemon` | PokeAPI | nested reference catalog | full replace (`refresh="drop_resources"`) |
-| `tickers` | Marketstack | ticker reference metadata | full replace |
-| `weather_forecast` | Open-Meteo | rolling 7-day forecast | **append** snapshots stamped with an `as_of` timestamp |
-| `weather_history` | Open-Meteo | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent) |
-| `stocks` | Marketstack | EOD prices + splits + dividends | **incremental** multi-resource — cursor + `merge` + lookback |
-| `shopify` | Shopify GraphQL | orders, products & customers | **incremental** — `updatedAt` cursor + `merge` + 7-day lookback |
-| `demo_api` | demo-data-api (Cloud Run) | users, orders & products | **incremental** — GCP→GCP via OIDC, `updated_since` cursor + `merge` |
-| `demo_api_flaky` / `demo_api_limited` | demo-data-api | stress tests | append / replace behind retry + rate-limit handling, count-validated |
+
+| Pipeline                              | Source                    | Data                                | Load strategy                                                        |
+| ------------------------------------- | ------------------------- | ----------------------------------- | -------------------------------------------------------------------- |
+| `pokemon`                             | PokeAPI                   | nested reference catalog            | full replace (`refresh="drop_resources"`)                            |
+| `tickers`                             | Marketstack               | ticker reference metadata           | full replace                                                         |
+| `weather_forecast`                    | Open-Meteo                | rolling 7-day forecast              | **append** snapshots stamped with an `as_of` timestamp               |
+| `weather_history`                     | Open-Meteo                | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent)              |
+| `stocks`                              | Marketstack               | EOD prices + splits + dividends     | **incremental** multi-resource — cursor + `merge` + lookback         |
+| `shopify`                             | Shopify GraphQL           | orders, products & customers        | **incremental** — `updatedAt` cursor + `merge` + 7-day lookback      |
+| `demo_api`                            | demo-data-api (Cloud Run) | users, orders & products            | **incremental** — GCP→GCP via OIDC, `updated_since` cursor + `merge` |
+| `demo_api_flaky` / `demo_api_limited` | demo-data-api             | stress tests                        | append / replace behind retry + rate-limit handling, count-validated |
+
 
 **Incremental loading & late-arriving data.** The incremental pipelines (`weather_history`, `stocks`, `shopify`, `demo_api`) resume from a per-resource cursor (tracked in dlt resource state by the shared `incremental_rows` loop) and only fetch new data, using `write_disposition="merge"` so re-runs never duplicate. Each source's `LOOKBACK_DAYS` constant re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (stock prices get split/dividend-adjusted, so `stocks` uses 3; Shopify orders get edited for a while, so it uses 7). The merge/lookback/cursor semantics are pinned by end-to-end duckdb tests (`tests/unit/test_runner_e2e.py`).
 
@@ -79,25 +80,28 @@ The registered pipelines intentionally cover different data shapes and load stra
 
 When a `BIGQUERY_STAGING_BUCKET` is set, dlt bulk-loads via GCS, and each pipeline picks a staged file format through `PipelineSpec.loader_file_format`:
 
-- **`jsonl`** (default) — right for all our pipelines. For narrow tables it stages smaller and BigQuery loads it faster than parquet, and it's the only format BigQuery can load `json` columns from, so it also yields native BigQuery `JSON` columns for nested data (via `max_table_nesting=0`, e.g. the `pokemon` pipeline).
-- **`parquet`** — an opt-in for a **wide numeric** table, where BigQuery's columnar load is ~2× faster. Not usable for `json` columns (BigQuery can't load them from parquet). We have no such pipeline today; the knob is kept for when one appears.
+- `**jsonl`** (default) — right for all our pipelines. For narrow tables it stages smaller and BigQuery loads it faster than parquet, and it's the only format BigQuery can load `json` columns from, so it also yields native BigQuery `JSON` columns for nested data (via `max_table_nesting=0`, e.g. the `pokemon` pipeline).
+- `**parquet**` — an opt-in for a **wide numeric** table, where BigQuery's columnar load is ~2× faster. Not usable for `json` columns (BigQuery can't load them from parquet). We have no such pipeline today; the knob is kept for when one appears.
 
 > We benchmarked this (staged loads into BigQuery via GCS): jsonl wins or ties on our narrow/nested data (smaller files, less memory, faster load), and parquet only pulls ahead on wide numeric tables — hence jsonl as the default with parquet as an opt-in.
 
 How much to normalize is a per-pipeline data-modeling choice. dlt has **no native BigQuery `RECORD`/`STRUCT`/`REPEATED` type** — nested data lands one of these ways:
 
 - **Child tables** — fully normalized into flat child tables (dlt default, `max_table_nesting` > 0); loads fine under either staging format.
-- **`JSON` column** — jsonl staging; keeps nested payloads as native BigQuery `JSON` (queryable with `JSON_VALUE`/`JSON_QUERY`). This is what the `pokemon` pipeline does.
+- `**JSON` column** — jsonl staging; keeps nested payloads as native BigQuery `JSON` (queryable with `JSON_VALUE`/`JSON_QUERY`). This is what the `pokemon` pipeline does.
 - **Native nested fields** (`RECORD`/`REPEATED`) — only for **Arrow-backed** sources via parquet + `autodetect_schema`; **not** available for Python-dict sources like our REST pipelines (they degrade to `STRING`).
 
 We use **jsonl → native `JSON`** for nested-heavy pipelines. First-class native nesting for dict sources is a dlt roadmap item, not yet supported — see the [BigQuery destination docs](https://dlthub.com/docs/dlt-ecosystem/destinations/bigquery) and dlt issues [#1592](https://github.com/dlt-hub/dlt/issues/1592) / [#4042](https://github.com/dlt-hub/dlt/issues/4042).
 
 ## 🔌 Interfaces
 
-This project includes two interfaces:
+The same registry-backed pipeline runner is exposed three ways, deliberately, to demo different GCP execution patterns for the same workload:
 
-- **API** — [FastAPI](https://fastapi.tiangolo.com) application served via Cloud Run (`src/dlt_gcp_demo/main_api.py`)
-- **CLI** — [Typer](https://typer.tiangolo.com) command-line app for Cloud Run Jobs (`src/dlt_gcp_demo/main_cli.py`)
+- **API → Cloud Run Service** — a [FastAPI](https://fastapi.tiangolo.com) app (`src/dlt_gcp_demo/main_api.py`) deployed as a Cloud Run *service*: request-driven, good for low-latency / on-demand triggers (and, via Cloud Tasks, chunked backfills).
+- **CLI → Cloud Run Job** — a [Typer](https://typer.tiangolo.com) command-line app (`src/dlt_gcp_demo/main_cli.py`) deployed as a Cloud Run *job*: fire-and-poll, good for scheduled/batch runs and long backfills.
+- **CLI → Cloud Batch** — the *same* CLI, submitted as a [Cloud Batch](https://cloud.google.com/batch) job that runs the container on a Compute Engine VM (`make submit-batch DEPLOY_CONFIG=<file> ARGS="run <pipeline> ..."`). Each submit is a one-off run (provision VM → run → tear down). Higher startup latency (~1–2 min VM boot) but bigger machines, Spot VMs, and no timeout ceiling — the "heavy/long batch" end of the spectrum. Reuses the Cloud Run Job's image (deploy it first).
+
+All three call the same `run_pipeline`, so behavior is identical; they differ only in how they're invoked and deployed. We keep them intentionally — the demo's point is to show one pipeline running across GCP's execution patterns. (A cost/behavior comparison lives in the benchmark notes: short/frequent favors the service, scheduled/batch favors the Cloud Run job, and Cloud Batch trades startup latency for cheap Spot compute on large/long work.)
 
 ## 📁 Project Structure
 
@@ -153,9 +157,10 @@ This project uses two layers of configuration files:
 Both have per-environment variants: `local`, `stage`, and `prod`.
 
 ### 🔒 .env Files and Secrets
+
 **⚠️By default none of the .env files are gitignored and will be included in the git history, do not store senstive credentials there.**
 
-`.env` files are useful for specifying service and deployment configuration. Having a set of files make it easy to see and change values across environments - like certain constants, deployment settings, etc. Exactly the kinf of thing we want to be version-tracked and reviewable in PRs.
+`.env` files are useful for specifying service and deployment configuration. Having a set of files make it easy to see and change values across environments - like certain constants, deployment  forsettings, etc. Exactly the kinf of thing we want to be version-tracked and reviewable in PRs.
 
 Any secrets needed should be managed via a secret manager (e.g., GCP Secret Manager) and fetched at runtime, rather than stored in static configuration files. Instead of specifying an API key or database password in a `.env` file, specify the secret's URI, ID, or resource path so it can be securely fetched at runtime. If secrets in a local file are needed, a gitignored file like `secrets.env` or `secrets.prod.env` could be added.
 
@@ -163,3 +168,4 @@ Any secrets needed should be managed via a secret manager (e.g., GCP Secret Mana
 
 - `utils/gcp_secrets.get_secret(secret_id)` reads a secret from **GCP Secret Manager** at runtime, using the same identity as BigQuery — impersonating `BIGQUERY_SERVICE_ACCOUNT` locally, ADC / Workload Identity when deployed (the service account needs `roles/secretmanager.secretAccessor`).
 - Config holds only the secret **id**, not the value — e.g. `MARKETSTACK_API_KEY_SECRET="marketstack-api-key"`. The `stocks` / `tickers` pipelines resolve the Marketstack API key this way inside the source, so the key never touches a file.
+
