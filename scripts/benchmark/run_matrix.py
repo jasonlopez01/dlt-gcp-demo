@@ -29,7 +29,10 @@ REGION = "us-west1"
 SERVICE = "dlt-gcp-demo-stage"
 JOB = "dlt-gcp-demo-stage"
 
-RESULTS_DIR = pathlib.Path(__file__).resolve().parents[2] / "secrets" / "benchmark" / "results"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RESULTS_DIR = ROOT / "secrets" / "benchmark" / "results"
+BATCH_SUBMIT = str(ROOT / "scripts" / "submit_cloud_batch_job.sh")
+DEPLOY_CONFIG = "stage.deploy.env"  # Batch submit reuses the deploy config
 COOLDOWN_SEC = 10 * 60
 RUNS_PER_CELL = 3
 LOG_FLUSH_SEC = 30  # wait for Cloud Logging to ingest before querying memory / cold-start
@@ -270,16 +273,98 @@ def run_job(wl: dict) -> dict:
     }
 
 
+# ── Cloud Batch run (CLI on a Compute Engine VM) ──
+
+
+def run_batch(wl: dict) -> dict:
+    """Submit the same CLI run as a Cloud Batch job, poll to completion, capture metrics.
+
+    Batch provisions a VM per submit, so `wall` splits into provisioning (submit->RUNNING, the VM
+    boot overhead) and exec (RUNNING->complete). Result + memory come from Cloud Logging like the
+    Cloud Run job. VM is e2-small (bigger than Cloud Run's 1 vCPU/1GiB) — a resource caveat.
+    """
+    started = now_utc()
+    # Reuse the production submit script; parse the generated job name from its output.
+    rc, out, err = sh(["bash", BATCH_SUBMIT, DEPLOY_CONFIG] + cli_args(wl).split(), timeout=300)
+    job_name = ""
+    for line in out.splitlines():
+        if "Batch job:" in line:
+            job_name = line.split("Batch job:")[1].strip()
+            break
+    if rc != 0 or not job_name:
+        return {"status": "error", "error": f"submit failed: {(err or out)[:300]}"}
+
+    # Poll the Batch job to a terminal state; pull transition timestamps from statusEvents.
+    events = []
+    state = None
+    job_uid = None
+    deadline = time.time() + JOB_MAX_WAIT_SEC
+    while time.time() < deadline:
+        rc, out, _ = sh(["gcloud", "batch", "jobs", "describe", job_name, "--location", REGION,
+                         "--project", PROJECT, "--format", "json"], timeout=120)
+        if rc == 0 and out.strip():
+            j = json.loads(out)
+            job_uid = j.get("uid")
+            st = j.get("status", {})
+            state = st.get("state")
+            events = st.get("statusEvents", [])
+            if state in ("SUCCEEDED", "FAILED"):
+                break
+        time.sleep(JOB_POLL_SEC)
+    ended = now_utc()
+
+    def _event_time(substr):
+        for e in events:
+            if substr in (e.get("description") or ""):
+                return e.get("eventTime")
+        return None
+
+    def _delta(a, b):
+        if not (a and b):
+            return None
+        pa = dt.datetime.fromisoformat(a.replace("Z", "+00:00"))
+        pb = dt.datetime.fromisoformat(b.replace("Z", "+00:00"))
+        return round((pb - pa).total_seconds(), 2)
+
+    queued_t = _event_time("to QUEUED") or (events[0].get("eventTime") if events else None)
+    running_t = _event_time("to RUNNING")
+    done_t = _event_time("to SUCCEEDED") or _event_time("to FAILED")
+    wall = _delta(queued_t, done_t)  # submit -> complete (what a caller waits)
+    provision_sec = _delta(queued_t, running_t)  # VM boot overhead
+    exec_sec = _delta(running_t, done_t)  # post-provision run
+
+    time.sleep(LOG_FLUSH_SEC)
+    # Batch logs key the job by resource.labels.job_id, whose VALUE is the job UID (not the name);
+    # the --output json result is auto-parsed into jsonPayload (like Cloud Run), memory in textPayload.
+    base = f'resource.type="batch.googleapis.com/Job" AND resource.labels.job_id="{job_uid}"'
+    result = _log_json_payload(f'{base} AND jsonPayload.pipeline_name="{wl["pipeline"]}"')
+    mem = _peak_memory_mb(_log_read(f'{base} AND textPayload:"Memory usage"'))
+    return {
+        "status": "ok" if (state == "SUCCEEDED" and result) else "error",
+        "error": None if (state == "SUCCEEDED" and result) else f"batch state={state} or no json result",
+        "batch_job": job_name,
+        "result": result,
+        "wall_sec": wall,
+        "provision_sec": provision_sec,
+        "exec_sec": exec_sec,
+        "peak_memory_mb": mem,
+        "cold_start": True,  # every submit provisions a fresh VM
+        "started": rfc3339(started),
+        "ended": rfc3339(ended),
+    }
+
+
 # ── Matrix ──
 
 
 def build_plan() -> list[tuple[dict, str, int]]:
-    """Order: per workload, alternate service/job with a cooldown between each (3 of each)."""
+    """Order: per workload, cycle service/job/batch with a cooldown between each (3 of each)."""
     plan = []
     for wl in WORKLOADS:
         for i in range(1, RUNS_PER_CELL + 1):
             plan.append((wl, "service", i))
             plan.append((wl, "job", i))
+            plan.append((wl, "batch", i))
     return plan
 
 
@@ -290,7 +375,7 @@ def result_path(wl: dict, deploy: str, run_no: int) -> pathlib.Path:
 def do_run(wl: dict, deploy: str, run_no: int) -> dict:
     record = {"workload": wl["id"], "pipeline": wl["pipeline"], "params": wl["params"],
               "deploy": deploy, "run_no": run_no, "captured_at": rfc3339(now_utc())}
-    outcome = run_service(wl) if deploy == "service" else run_job(wl)
+    outcome = {"service": run_service, "job": run_job, "batch": run_batch}[deploy](wl)
     record.update(outcome)
     res = outcome.get("result") or {}
     rows = sum(res.get("row_counts", {}).values()) if res else None
@@ -301,14 +386,18 @@ def do_run(wl: dict, deploy: str, run_no: int) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--smoke", action="store_true", help="1 svc + 1 job on demo_api, no cooldown")
+    ap.add_argument("--smoke", action="store_true", help="1 run per deploy on demo_api, no cooldown")
+    ap.add_argument("--batch-only", action="store_true", help="only the batch cells (keep existing svc/job results)")
     ap.add_argument("--cooldown", type=int, default=COOLDOWN_SEC, help="seconds between runs")
     args = ap.parse_args()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     if args.smoke:
         demo = next(w for w in WORKLOADS if w["id"] == "demo_api")
-        plan, cooldown, suffix = [(demo, "service", 0), (demo, "job", 0)], 0, "smoke"
+        plan, cooldown, suffix = [(demo, "batch", 0)], 0, "smoke"
+    elif args.batch_only:
+        plan = [(wl, "batch", i) for wl in WORKLOADS for i in range(1, RUNS_PER_CELL + 1)]
+        cooldown, suffix = args.cooldown, "run"
     else:
         plan, cooldown, suffix = build_plan(), args.cooldown, "run"
 
