@@ -1,0 +1,46 @@
+"""<Source> reference pipeline: `<name>` (full replace).
+
+<1-2 lines: what the catalog/lookup contains and why it's cheap to fully reload each run.
+Mirror the `tickers` section of marketstack.py.>
+"""
+
+from collections.abc import Iterator
+
+import dlt
+
+from dlt_gcp_demo.dlt.base import PipelineSpec
+from dlt_gcp_demo.dlt.http_client import request_json
+
+BASE_URL = "https://api.example.com/v1"
+
+
+def _clean(record: dict) -> dict:
+    """Map one API record to a flat row. Pure + unit-testable (no dlt context)."""
+    return {
+        "id": record.get("id"),
+        "name": record.get("name"),
+    }
+
+
+@dlt.resource(name="<table>", write_disposition="replace")
+def <table>() -> Iterator[dict]:
+    """Full replace each run — reference data is small and cheap to reload. HTTP only via
+    request_json; loop pages here if the endpoint paginates (see marketstack._fetch_paginated)."""
+    body = request_json("GET", f"{BASE_URL}/<endpoint>", timeout=30)
+    for record in body["data"]:
+        yield _clean(record)
+
+
+@dlt.source
+def <name>_source():
+    yield <table>()
+
+
+<name>_pipeline = PipelineSpec(
+    name="<name>",
+    description="<one-line description for `list-pipelines`>",
+    source=lambda p: <name>_source(),  # reference: window ignored
+    pipeline_name="<name>",
+    db_name="<name>.duckdb",
+    refresh="drop_resources",  # reference data — full replace each run (this is also the default)
+)

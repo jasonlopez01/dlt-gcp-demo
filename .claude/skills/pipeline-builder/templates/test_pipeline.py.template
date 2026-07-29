@@ -1,0 +1,87 @@
+"""Unit tests for the <name> pipeline (mocked HTTP, no network, no GCP).
+
+Two layers, mirroring the repo's style:
+- pure transforms (`_clean`) tested directly — fast, no dlt context (see test_shopify.py);
+- one end-to-end load into a tmp duckdb with request_json mocked, through the real runner
+  (see test_runner_e2e.py).
+"""
+
+from unittest.mock import patch
+
+import duckdb
+import pytest
+
+from dlt_gcp_demo.config.app_config import APP_CONFIG
+from dlt_gcp_demo.dlt import <name>, registry
+from dlt_gcp_demo.dlt.base import RunParams, dataset_name
+
+# A canned API body matching the endpoint's real shape (one page). Keep it minimal but realistic.
+SAMPLE_BODY = {
+    "data": [
+        {"id": 1, "date": "2024-01-01T00:00:00Z", "value": 10},
+        {"id": 2, "date": "2024-01-02T00:00:00Z", "value": 20},
+    ]
+}
+
+
+# ── pure transforms ──
+
+
+def test_clean_maps_record_to_flat_row():
+    row = <name>._clean(SAMPLE_BODY["data"][0])
+    assert row == {"id": 1, "date": "2024-01-01", "value": 10}
+
+
+# ── end-to-end load into duckdb (HTTP mocked) ──
+
+
+@pytest.fixture
+def pipelines_dir(tmp_path, monkeypatch):
+    """Isolate dlt state + the duckdb file into a per-test tmp dir (destination stays duckdb)."""
+    monkeypatch.setattr(APP_CONFIG, "LOCAL_PIPELINES_DIR", str(tmp_path))
+    return tmp_path
+
+
+def _count(name: str, table: str) -> int:
+    con = duckdb.connect(f"{APP_CONFIG.LOCAL_PIPELINES_DIR}/{name}.duckdb", read_only=True)
+    try:
+        return con.execute(f"select count(*) from {dataset_name(name)}.{table}").fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_end_to_end_load(pipelines_dir):
+    # OAuth sources (utils/<name>_auth.py): also patch the token helper, e.g.
+    #   patch.object(<name>, "get_access_token", return_value="tok")
+    # — it runs before request_json to build the auth header, so mocking only request_json still
+    # lets it reach Secret Manager. See test_spotify.py.
+    with patch.object(<name>, "request_json", return_value=SAMPLE_BODY):
+        result = registry.run_pipeline("<name>", RunParams(row_limit=10))
+    assert result.row_counts == {"<table>": 2}
+    assert _count("<name>", "<table>") == 2
+
+
+# ── incremental only: cursor advances + window is honored (delete for reference/append) ──
+
+
+def _stored_cursor(name: str, key: str):
+    import dlt
+
+    pipeline = dlt.attach(pipeline_name=name, pipelines_dir=APP_CONFIG.LOCAL_PIPELINES_DIR)
+
+    def find(node):
+        if isinstance(node, dict):
+            if key in node:
+                return node[key]
+            for value in node.values():
+                if (found := find(value)) is not None:
+                    return found
+        return None
+
+    return find(pipeline.state)
+
+
+def test_incremental_cursor_advances(pipelines_dir):
+    with patch.object(<name>, "request_json", return_value=SAMPLE_BODY):
+        registry.run_pipeline("<name>")
+    assert _stored_cursor("<name>", "last_date") == "2024-01-02"  # max cursor seen

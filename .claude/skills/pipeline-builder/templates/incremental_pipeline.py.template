@@ -1,0 +1,80 @@
+"""<Source> pipeline: `<name>`.
+
+<1-2 lines: what the API returns, the cursor grain (date/timestamp), why it's incremental
+(revised after publication? backfillable history?), and the merge key. Mirror weather.py /
+marketstack.py docstrings.>
+"""
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+
+import dlt
+
+# from dlt_gcp_demo.config.app_config import APP_CONFIG        # only if using a secret (see _access_key)
+from dlt_gcp_demo.dlt.base import LoadWindow, PipelineSpec, incremental_rows
+from dlt_gcp_demo.dlt.http_client import request_json
+
+# from dlt_gcp_demo.utils.gcp_secrets import get_secret        # only if the API needs a key
+
+BASE_URL = "https://api.example.com/v1"
+BACKFILL_DAYS = 30  # default first-run backfill window
+LOOKBACK_DAYS = 1  # re-scan the last N days each run for late corrections (0 if data is immutable)
+
+
+def _clean(record: dict) -> dict:
+    """Map one API record to a flat row. Pure + unit-testable (no dlt context)."""
+    return {
+        "id": record["id"],
+        "date": record["date"][:10],  # the cursor + part of the primary key
+        "value": record.get("value"),
+    }
+
+
+def _fetch(start_dt: datetime, end_dt: datetime) -> Iterator[dict]:
+    """Yield cleaned rows for the inclusive [start, end] window. HTTP only via request_json.
+
+    Receives inclusive UTC instants; take .date() for a date-grain API. For a paginated endpoint,
+    loop pages here (see marketstack._fetch_paginated). Yielding nothing (e.g. the window sits in a
+    data-lag zone) is fine — the shared loop leaves the cursor untouched.
+    """
+    body = request_json(
+        "GET",
+        f"{BASE_URL}/<endpoint>",
+        params={"from": start_dt.date().isoformat(), "to": end_dt.date().isoformat()},
+        timeout=30,
+    )
+    for record in body["data"]:
+        yield _clean(record)
+
+
+@dlt.resource(name="<table>", write_disposition="merge", primary_key=("id", "date"))
+def <table>(window: LoadWindow | None = None) -> Iterator[dict]:
+    """Incremental load through the shared cursor loop. `merge` on the primary key keeps the
+    re-fetched lookback overlap idempotent while applying revisions."""
+    yield from incremental_rows(
+        _fetch,
+        cursor_from_row=lambda r: r["date"],
+        default_start=datetime.now(UTC) - timedelta(days=BACKFILL_DAYS),
+        # default_end=<availability boundary>,   # omit to default to now(UTC)
+        lookback_days=LOOKBACK_DAYS,
+        window=window,
+        state_key="last_date",
+    )
+
+
+@dlt.source
+def <name>_source(window: LoadWindow | None = None):
+    yield <table>(window=window)
+    # yield <other_resource>(window=window)   # add more resources here; they extract in parallel
+
+
+<name>_pipeline = PipelineSpec(
+    name="<name>",
+    description="<one-line description for `list-pipelines`>",
+    source=lambda p: <name>_source(window=p.window),
+    pipeline_name="<name>",
+    db_name="<name>.duckdb",
+    refresh=None,  # incremental: preserve the cursor + existing rows across runs
+    incremental=True,  # date/timestamp cursor; backfillable via --start/--end
+    backfill_chunk_days=0,  # set >0 (e.g. 90) to split large backfills into sequential chunks
+)
