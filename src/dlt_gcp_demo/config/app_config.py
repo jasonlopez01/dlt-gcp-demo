@@ -123,6 +123,15 @@ class AppConfigModel(BaseSettings):
     SHOPIFY_CLIENT_SECRET_SECRET: str | None = Field(
         default=None, description="GCP Secret Manager secret id holding the Shopify app client secret."
     )
+    # Spotify Web API — Client Credentials (app-only) flow: the client id/secret are exchanged at
+    # runtime for a ~1h bearer token (see utils.spotify_auth). Personalized endpoints (a user's top
+    # items, library, playlists) need the user-auth flow and are intentionally out of scope.
+    SPOTIFY_CLIENT_ID_SECRET: str | None = Field(
+        default=None, description="GCP Secret Manager secret id holding the Spotify app client id."
+    )
+    SPOTIFY_CLIENT_SECRET_SECRET: str | None = Field(
+        default=None, description="GCP Secret Manager secret id holding the Spotify app client secret."
+    )
 
 
 # Load app config from a .env file in config/app_envs/, specified by filename via APP_CONFIG_FILE.

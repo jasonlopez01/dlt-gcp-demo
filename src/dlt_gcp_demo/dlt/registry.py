@@ -35,6 +35,7 @@ from dlt_gcp_demo.dlt.demo_api import (
 from dlt_gcp_demo.dlt.marketstack import stocks_pipeline, tickers_pipeline
 from dlt_gcp_demo.dlt.pokemon import pokemon_pipeline
 from dlt_gcp_demo.dlt.shopify import shopify_pipeline
+from dlt_gcp_demo.dlt.spotify import spotify_genre_charts_pipeline
 from dlt_gcp_demo.dlt.weather import weather_forecast_pipeline, weather_history_pipeline
 from dlt_gcp_demo.utils.run_lock import ConcurrentRunError, pipeline_run_lock
 
@@ -150,6 +151,7 @@ REGISTRY: dict[str, PipelineSpec] = {
         stocks_pipeline,
         tickers_pipeline,
         shopify_pipeline,
+        spotify_genre_charts_pipeline,
         demo_api_pipeline,
         demo_api_flaky_pipeline,
         demo_api_limited_pipeline,
