@@ -33,6 +33,8 @@ RetryPredicate = Callable[[requests.Response | None, BaseException | None], bool
 
 # One Client per (max_attempts, retry_condition) so sessions/pools are reused across requests
 # (a Client's retry policy is fixed at construction; distinct budgets need distinct clients).
+# Keyed on the predicate's identity, so pass a stable module-level function (as sources do), NOT a
+# per-call lambda — a fresh callable each call would defeat pooling and grow this dict unbounded.
 _clients: dict[tuple[int, RetryPredicate | None], Client] = {}
 
 

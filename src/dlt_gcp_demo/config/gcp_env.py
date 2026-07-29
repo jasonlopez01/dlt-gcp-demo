@@ -6,7 +6,7 @@ from functools import lru_cache
 
 from pydantic import BaseModel, ConfigDict, Field
 
-DEAULT_STR_VALUE = "not-set"
+DEFAULT_STR_VALUE = "not-set"
 
 GCP_METADATA_BASE = "http://metadata.google.internal/computeMetadata/v1"
 GCP_METADATA_HEADERS = {"Metadata-Flavor": "Google"}
@@ -26,11 +26,11 @@ class DeployedEnvData(BaseModel):
 
     IS_DEPLOYED: bool = Field(description="True if in a deployed environment (not local)", default=False)
 
-    GCP_PROJECT: str = Field(description="GCP Project from env", default=DEAULT_STR_VALUE)
-    GCP_REGION: str = Field(description="GCP Region from env", default=DEAULT_STR_VALUE)
-    SERVICE_ID: str = Field(description="Service ID from env", default=DEAULT_STR_VALUE)
-    SERVICE_VERSION: str = Field(description="Service version from env", default=DEAULT_STR_VALUE)
-    SERVICE_ACCOUNT_EMAIL: str = Field(description="Serivce Accountfrom env", default=DEAULT_STR_VALUE)
+    GCP_PROJECT: str = Field(description="GCP Project from env", default=DEFAULT_STR_VALUE)
+    GCP_REGION: str = Field(description="GCP Region from env", default=DEFAULT_STR_VALUE)
+    SERVICE_ID: str = Field(description="Service ID from env", default=DEFAULT_STR_VALUE)
+    SERVICE_VERSION: str = Field(description="Service version from env", default=DEFAULT_STR_VALUE)
+    SERVICE_ACCOUNT_EMAIL: str = Field(description="Service account from env", default=DEFAULT_STR_VALUE)
 
 
 @lru_cache
@@ -57,7 +57,10 @@ def load_deployed_env_data() -> DeployedEnvData:
     )
 
 
-# Load in GCP env data if deployed and export values as env variables
+# Load in GCP env data if deployed and export values as env variables.
 GCP_ENV_DATA = load_deployed_env_data()
 
-os.environ.update({k: str(v) for k, v in GCP_ENV_DATA.model_dump(exclude_none=True).items()})
+# Export only when actually deployed: locally the fields hold sentinel defaults ("not-set"), which
+# must not leak into os.environ where other tooling could read them as real values.
+if GCP_ENV_DATA.IS_DEPLOYED:
+    os.environ.update({k: str(v) for k, v in GCP_ENV_DATA.model_dump(exclude_none=True).items()})
