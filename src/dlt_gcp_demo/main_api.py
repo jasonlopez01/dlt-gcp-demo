@@ -11,13 +11,13 @@ from dlt_gcp_demo.config.app_config import APP_CONFIG
 from dlt_gcp_demo.config.gcp_env import GCP_ENV_DATA
 from dlt_gcp_demo.config.logging_config import configure_logging, get_logger
 
-configure_logging(APP_CONFIG.LOG_LEVEL, APP_CONFIG.APP_ENV)
+configure_logging(APP_CONFIG.LOG_LEVEL, APP_CONFIG.APP_ENV, service=APP_CONFIG.APP_NAME)
 logger = get_logger(__name__)
 
 app = FastAPI(title="DLT GCP Demo", description="A demo project deploying Data Load Tool (DLT) on GCP .")
 app.include_router(pipelines_router)
 
-logger.info("starting", service=APP_CONFIG.APP_NAME, env=APP_CONFIG.APP_ENV, log_level=APP_CONFIG.LOG_LEVEL)
+logger.info("starting", log_level=APP_CONFIG.LOG_LEVEL)
 
 
 @app.middleware("http")
@@ -35,9 +35,16 @@ async def logging_middleware(request: Request, call_next: Callable[[Request], Aw
     structlog.contextvars.bind_contextvars(**ctx)
 
     start = time.perf_counter()
-    response: Response = await call_next(request)
-    duration_ms = round((time.perf_counter() - start) * 1000, 1)
+    try:
+        response: Response = await call_next(request)
+    except Exception:
+        # Without this an unhandled handler error leaves no request log at all, just the
+        # traceback from the server's own error handling.
+        duration_ms = round((time.perf_counter() - start) * 1000, 1)
+        logger.exception("request failed", duration_ms=duration_ms)
+        raise
 
+    duration_ms = round((time.perf_counter() - start) * 1000, 1)
     logger.info("request", status_code=response.status_code, duration_ms=duration_ms)
     return response
 
@@ -57,6 +64,7 @@ def index() -> str:
     """
 
 
-@app.get("/healthcheck", tags=["health"])
+@app.get(APP_CONFIG.HEALTH_CHECK_ROUTE, tags=["health"])
 def healthcheck() -> dict:
-    return {"status": "ok", "service": "dlt-gcp-demo"}
+    # Sourced from config rather than baked in, so the response follows APP_CONFIG_FILE.
+    return {"status": "ok", "service": APP_CONFIG.APP_NAME, "env": APP_CONFIG.APP_ENV}

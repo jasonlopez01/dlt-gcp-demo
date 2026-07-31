@@ -5,67 +5,57 @@ environments so that Google Cloud Logging can parse severity and fields correctl
 
 Usage:
     from dlt_gcp_demo.config.logging_config import configure_logging, get_logger
-    configure_logging(log_level="INFO", app_env="local")
+    configure_logging(log_level="INFO", app_env="local", service="my-app")
     logger = get_logger(__name__)
-    logger.info("started", app="my-app")
+    logger.info("started")
 """
 
 import logging
 import sys
 
 import structlog
+from structlog.typing import EventDict, FilteringBoundLogger, Processor
 
 
-def configure_logging(log_level: str, app_env: str) -> None:
-    """Configure structlog and stdlib logging bridge. Call once at application startup."""
-    log_level_int = logging.getLevelName(log_level.upper())
+def configure_logging(log_level: str, app_env: str, service: str | None = None) -> None:
+    """Configure structlog and the stdlib logging bridge. Call once at application startup."""
+    log_level_int = logging.getLevelNamesMapping()[log_level.upper()]
 
-    shared_processors: list = [
+    processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_logger_name,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
     ]
+    if service is not None:
+        processors.append(_add_service_context(service, app_env))
 
     if app_env == "local":
-        renderer = structlog.dev.ConsoleRenderer()
-        structlog.configure(
-            processors=shared_processors + [renderer],
-            wrapper_class=structlog.make_filtering_bound_logger(log_level_int),
-            context_class=dict,
-            logger_factory=structlog.PrintLoggerFactory(),
-            cache_logger_on_first_use=True,
-        )
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(
-            structlog.stdlib.ProcessorFormatter(
-                foreign_pre_chain=list(shared_processors),
-                processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
-            )
-        )
+        renderer: Processor = structlog.dev.ConsoleRenderer()
     else:
-        # add_logger_name requires a stdlib-backed logger — only valid with LoggerFactory, not PrintLoggerFactory
-        shared_processors.insert(1, structlog.stdlib.add_logger_name)
-        # GCP Cloud Logging reads specific keys: 'severity' (level), 'time' (timestamp) and
-        # 'message' (the Logs Explorer summary line) — map structlog's fields before rendering.
-        shared_processors.append(_rename_for_gcp)
+        # GCP Cloud Logging reads 'severity' for the level and 'time' for the entry timestamp.
+        processors.append(_rename_for_gcp)
         renderer = structlog.processors.JSONRenderer()
-        structlog.configure(
-            processors=list(shared_processors) + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
-            wrapper_class=structlog.make_filtering_bound_logger(log_level_int),
-            context_class=dict,
-            logger_factory=structlog.stdlib.LoggerFactory(),
-            cache_logger_on_first_use=True,
-        )
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(
-            structlog.stdlib.ProcessorFormatter(
-                foreign_pre_chain=list(shared_processors),
-                processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
-            )
-        )
 
+    # Route both structlog-native and stdlib (uvicorn, etc.) records through one
+    # ProcessorFormatter so all output shares the same processor chain and renderer.
+    structlog.configure(
+        processors=[*processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        wrapper_class=structlog.make_filtering_bound_logger(log_level_int),
+        context_class=dict,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        structlog.stdlib.ProcessorFormatter(
+            foreign_pre_chain=processors,
+            processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
+        )
+    )
     _configure_stdlib_handler(handler, log_level_int)
 
 
@@ -77,12 +67,23 @@ def _configure_stdlib_handler(handler: logging.Handler, log_level_int: int) -> N
     logging.getLogger("uvicorn.access").propagate = False  # replaced by request logging middleware
 
 
-def get_logger(name: str | None = None) -> structlog.BoundLogger:
+def get_logger(name: str | None = None) -> FilteringBoundLogger:
     return structlog.get_logger(name)
 
 
-def _rename_for_gcp(logger: object, method: str, event_dict: structlog.types.EventDict) -> structlog.types.EventDict:
-    """Map structlog's fields to the keys Cloud Logging reads: severity, time, and message.
+def _add_service_context(service: str, env: str) -> Processor:
+    """Build a processor that attaches service and env to every log entry."""
+
+    def processor(logger: object, method: str, event_dict: EventDict) -> EventDict:
+        event_dict.setdefault("service", service)
+        event_dict.setdefault("env", env)
+        return event_dict
+
+    return processor
+
+
+def _rename_for_gcp(logger: object, method: str, event_dict: EventDict) -> EventDict:
+    """Map structlog fields to the keys Cloud Logging reads: 'severity', 'time' and 'message'.
 
     Cloud Logging promotes 'severity' to the entry level, 'time' to the entry timestamp, and shows
     'message' as the Logs Explorer summary line (otherwise it renders the whole JSON payload).

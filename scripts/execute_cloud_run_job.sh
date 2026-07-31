@@ -13,7 +13,7 @@
 #
 # Requirements:
 #   - gcloud CLI installed and authenticated
-#   - Cloud Run Job already deployed (run deploy_job_from_image.sh first)
+#   - Cloud Run Job already deployed (run deploy_cloud_run_job.sh first)
 #   - Deploy config file present in deploy_configs/
 
 set -euo pipefail
