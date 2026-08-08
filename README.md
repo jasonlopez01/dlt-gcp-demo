@@ -169,3 +169,7 @@ Any secrets needed should be managed via a secret manager (e.g., GCP Secret Mana
 - `utils/gcp_secrets.get_secret(secret_id)` reads a secret from **GCP Secret Manager** at runtime, using the same identity as BigQuery — impersonating `BIGQUERY_SERVICE_ACCOUNT` locally, ADC / Workload Identity when deployed (the service account needs `roles/secretmanager.secretAccessor`).
 - Config holds only the secret **id**, not the value — e.g. `MARKETSTACK_API_KEY_SECRET="marketstack-api-key"`. The `stocks` / `tickers` pipelines resolve the Marketstack API key this way inside the source, so the key never touches a file.
 
+---
+
+Generated with [gcp-pytemplate](https://github.com/jasonlopez01/gcp-pytemplate).
+
