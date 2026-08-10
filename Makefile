@@ -1,4 +1,5 @@
-.PHONY: setup install lint test start-api execute-job invoke-api deploy_gcr deploy_gcrj help
+.PHONY: setup install lint test start-api execute-job invoke-api deploy_gcr deploy_gcrj \
+        create-tasks-queue create-staging-bucket destroy-plan destroy help
 
 # ── Help ──────────────────────────────────────────────────────────────────────
 
@@ -104,6 +105,36 @@ ifndef DEPLOY_CONFIG
 	$(error DEPLOY_CONFIG is required. Usage: make create-staging-bucket DEPLOY_CONFIG=stage.deploy.env)
 endif
 	bash ./scripts/create_staging_bucket.sh $(DEPLOY_CONFIG)
+
+
+# ── Destroy ───────────────────────────────────────────────────────────────────
+
+# Tears down everything deploy + create-* built for one env: Cloud Run service & job, Cloud Batch
+# jobs, Cloud Tasks queue, BigQuery datasets, staging bucket, buildpack images. Prints a plan and
+# requires typing the env name to confirm. Preview it first with destroy-plan.
+#
+# The runtime service account is shared by stage and prod, so it is NOT deleted by default. Add
+# ARGS=--delete-service-account on the last env you tear down; it's skipped automatically while
+# another env still has live resources using it.
+#
+# Usage:
+#   make destroy-plan DEPLOY_CONFIG=stage.deploy.env    # read-only preview
+#   make destroy DEPLOY_CONFIG=stage.deploy.env
+#   make destroy DEPLOY_CONFIG=stage.deploy.env ARGS=--yes
+#   make destroy DEPLOY_CONFIG=prod.deploy.env ARGS=--delete-service-account
+
+destroy-plan: ## Preview what `make destroy` would delete, without deleting (DEPLOY_CONFIG=<file>)
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make destroy-plan DEPLOY_CONFIG=stage.deploy.env)
+endif
+	bash ./scripts/destroy_gcp_resources.sh $(DEPLOY_CONFIG) --dry-run $(ARGS)
+
+
+destroy: ## Delete ALL deployed GCP resources for an env — irreversible (DEPLOY_CONFIG=<file>)
+ifndef DEPLOY_CONFIG
+	$(error DEPLOY_CONFIG is required. Usage: make destroy DEPLOY_CONFIG=stage.deploy.env)
+endif
+	bash ./scripts/destroy_gcp_resources.sh $(DEPLOY_CONFIG) $(ARGS)
 
 
 # ── Pipelines ─────────────────────────────────────────────────────────────────
