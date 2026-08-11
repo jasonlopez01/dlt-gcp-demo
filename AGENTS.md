@@ -14,6 +14,12 @@ Use `make` for all core operations. Run `make help` to list everything available
 | `make deploy_gcr DEPLOY_CONFIG=<file>` | Deploy to Cloud Run |
 | `make deploy_gcrj DEPLOY_CONFIG=<file>` | Deploy as Cloud Run Job |
 | `make execute-job DEPLOY_CONFIG=<file> [ARGS="..."]` | Execute an existing Cloud Run Job |
+| `make submit-batch DEPLOY_CONFIG=<file> ARGS="..."` | Submit a one-off Cloud Batch run of the CLI |
+| `make invoke-api DEPLOY_CONFIG=<file> ARGS="..."` | Call the deployed IAM-gated Cloud Run API |
+| `make create-tasks-queue DEPLOY_CONFIG=<file>` | Create/update the Cloud Tasks backfill queue |
+| `make create-staging-bucket DEPLOY_CONFIG=<file>` | Create/update the GCS staging bucket |
+| `make destroy-plan DEPLOY_CONFIG=<file>` | Preview a teardown, read-only |
+| `make destroy DEPLOY_CONFIG=<file> [ARGS=--delete-service-account]` | Tear down an environment's GCP resources |
 
 Do not invoke `uv`, `ruff`, `pytest`, or `uvicorn` directly — use the make targets above.
 
@@ -43,9 +49,13 @@ APP_CONFIG_FILE=stage.env make start-api
   - `main_cli.py` — Typer CLI entrypoint
   - `cli/` — commands
   - `app/` — shared business logic
+  - `dlt/` — pipeline modules plus the shared runner (`base.py`, `registry.py`, `http_client.py`)
+  - `utils/` — GCP auth, Secret Manager, run lock, Cloud Tasks, caching
   - `config/` — app config, logging config, GCP env detection
 - `deploy_configs/` — per-environment deploy settings (`stage`, `prod`)
-- `scripts/` — deployment shell scripts (invoked via make)
+- `scripts/` — deploy/operate/teardown shell scripts (invoked via make), plus `benchmark/` and `shopify/` helpers
+- `tests/` — `unit/` (incl. end-to-end duckdb runs) and `integration/`
+- `docs/source_api_specs/` — vendored upstream API specs
 
 ## Key Rules
 
@@ -57,6 +67,14 @@ APP_CONFIG_FILE=stage.env make start-api
 
 **Intra-run parallelism.** A source's independent resources extract concurrently within one run. It's a central policy, not per-resource: `PipelineSpec.parallelize` (default True) drives `source.parallelize()` in `registry._build_source`, with the pool sized by `PIPELINE_EXTRACT_WORKERS` (default 3, applied via `dlt.config`). Don't put `parallelized=True` on individual resources; set `parallelize=False` on the spec to opt a pipeline out (shared strict rate limit). Orthogonal to backfill chunking — single-run, single-state, so it doesn't touch the concurrency-safety the run lock guards. Cursors stay per-resource-scoped under concurrency (pinned by `tests/unit/test_runner_e2e.py`).
 
+**Teardown.** `scripts/destroy_gcp_resources.sh` (via `make destroy`) is the inverse of the deploy
+and `create-*` targets. Two invariants when touching it: BigQuery dataset names must come from the
+pipeline registry, never a `*_<env>` glob (the project holds datasets owned by other services that a
+glob would match, so the script aborts if the registry can't be read); and the runtime service
+account is shared across environments, so it stays opt-in behind `--delete-service-account` and is
+skipped while another env still has live resources. Anything new that a deploy or `create-*` target
+provisions should gain a matching probe, plan line, and delete step.
+
 **Keep documentation in sync.** When making changes that affect functionality or interfaces (API request/responses, CLI flags, MCP tools, Python version support, make targets, project layout), update `README.md` and `AGENTS.md` to match. The Prerequisites, Usage, and Development sections of `README.md` and the Commands table in `AGENTS.md` are the primary places to check.
 
 
@@ -64,7 +82,8 @@ APP_CONFIG_FILE=stage.env make start-api
 
 **Use Pydantic for data modeling.** Prefer `pydantic.BaseModel` over native `@dataclass` for any structured data (config objects, request/response shapes, context models). Use `model_validator` and `field_validator` for validation logic rather than `__post_init__`. Pydantic models are the single source of truth for schema, validation, and serialization.
 
-**Use modern Python type hints.** Target Python 3.10+ syntax throughout:
+**Use modern Python type hints.** The project requires Python 3.13+ (`requires-python` in
+`pyproject.toml`); use at least 3.10-era syntax throughout:
 - Built-in generics: `list[str]`, `dict[str, int]`, `tuple[str, ...]` — not `List`, `Dict`, `Tuple` from `typing`
 - Union shorthand: `str | None` — not `Optional[str]` or `Union[str, None]`
 - `typing.Any`, `typing.Literal`, `typing.TypeVar`, `typing.Protocol` are still fine where needed

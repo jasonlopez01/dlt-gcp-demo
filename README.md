@@ -1,10 +1,55 @@
 # DLT GCP Demo
 
-A demo project deploying Data Load Tool (DLT) on GCP .
+Production-shaped [dlt](https://dlthub.com) pipelines on Google Cloud. One registry-backed pipeline
+runner ingests ten pipelines across six public and private REST APIs into BigQuery, and the same
+runner is deployed three ways (Cloud Run service, Cloud Run job, Cloud Batch) so the execution
+patterns can be compared on identical work.
+
+It's a reference implementation rather than a tutorial: the interesting parts are the shared
+orchestration layer and the operational concerns around it, not the individual sources.
+
+## 🔍 What this demonstrates
+
+**dlt patterns**
+
+- A **pipeline registry** instead of per-pipeline entrypoints. A source declares a `PipelineSpec`;
+  the shared runner supplies destination, dataset naming, run lock, retries, row caps, audit table,
+  and post-load validation. Adding a source is one module plus one registry line.
+- **Incremental loading** with per-resource cursors and `merge` write disposition, so re-runs never
+  duplicate. A per-source `LOOKBACK_DAYS` re-scans recent data each run so corrections upstream
+  (adjusted stock prices, edited Shopify orders) get re-applied.
+- **Load strategies side by side**: full replace, append-only snapshots, and incremental merge, each
+  chosen to fit the data's shape. See the [table below](#load-strategies-demonstrated).
+- **Backfills** as inclusive date windows, and large ones split into sequential resumable chunks.
+- **Intra-run parallelism** across a source's independent resources, applied centrally.
+- **Staging format trade-offs** for BigQuery bulk loads (jsonl vs parquet), and the options for
+  nested data given dlt has no native BigQuery `RECORD` type.
+
+**GCP patterns**
+
+- **One workload, three execution targets**: request-driven Cloud Run service, fire-and-poll Cloud
+  Run job, and Cloud Batch on a Spot VM. Benchmarked against each other for cost and latency.
+- **Secrets by reference**: config stores a Secret Manager secret *id*, never a value. Values are
+  fetched at runtime, so no credential ever lands in a file or the git history.
+- **Service-account auth end to end**: impersonation locally, ADC when deployed, and OIDC identity
+  tokens for authenticated service-to-service calls into an IAM-gated Cloud Run service.
+- **Async fan-out** of backfill chunks over Cloud Tasks, so no long HTTP connection is held.
+- **Distributed run locking** via a GCS object, so overlapping runs of one pipeline fail fast
+  instead of corrupting shared dlt state.
+- **Structured logging** to Cloud Logging with trace correlation.
+- **Reproducible teardown**: [`make destroy`](#-teardown) removes everything an environment
+  deployed, so the demo can be stood up and torn down on demand.
+
+**Engineering practice**
+
+- A single HTTP seam owning retry, backoff, and 429 `Retry-After` handling for every source.
+- Deliberate stress-test pipelines (`demo_api_flaky`, `demo_api_limited`) that exercise that policy
+  against endpoints which fail and rate-limit on purpose.
+- End-to-end duckdb tests pinning the merge, cursor, and lookback semantics.
 
 ## 📋 Prerequisites
 
-- [Python 3.10+](https://www.python.org/downloads/)
+- [Python 3.13+](https://www.python.org/downloads/)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - [Google Cloud SDK (gcloud)](https://cloud.google.com/sdk/docs/install)
 
@@ -19,13 +64,20 @@ make setup
 Run `make help` to see all available commands:
 
 ```
-  setup           Install dependencies
-  lint            Lint and format with ruff
-  test            Run tests
-  start-api       Start the FastAPI server locally (APP_CONFIG=local.env)
-  execute-job     Execute an existing Cloud Run Job (DEPLOY_CONFIG=<file> [ARGS="<cli args>"])
-  deploy_gcr      Deploy to Cloud Run service (DEPLOY_CONFIG=<file>)
-  deploy_gcrj     Deploy to Cloud Run Job (DEPLOY_CONFIG=<file>)
+  setup                  Install dependencies
+  install                Install CLI globally as editable
+  lint                   Lint and format with ruff
+  test                   Run tests
+  start-api              Start the FastAPI server locally (APP_CONFIG=local.env)
+  execute-job            Execute an existing Cloud Run Job (DEPLOY_CONFIG=<file> [ARGS="<cli args>"])
+  submit-batch           Submit a one-off Cloud Batch run of the CLI (DEPLOY_CONFIG=<file> ARGS="...")
+  invoke-api             Call the deployed Cloud Run API behind IAM (DEPLOY_CONFIG=<file> ARGS="...")
+  deploy_gcr             Deploy to Cloud Run service (DEPLOY_CONFIG=<file>)
+  deploy_gcrj            Deploy to Cloud Run Job (DEPLOY_CONFIG=<file>)
+  create-tasks-queue     Create/update the Cloud Tasks backfill queue (DEPLOY_CONFIG=<file>)
+  create-staging-bucket  Create/update the GCS staging bucket (DEPLOY_CONFIG=<file>)
+  destroy-plan           Preview what `make destroy` would delete (DEPLOY_CONFIG=<file>)
+  destroy                Delete ALL deployed GCP resources for an env (DEPLOY_CONFIG=<file>)
 ```
 
 ## 🦆 Pipelines
@@ -65,12 +117,17 @@ The registered pipelines intentionally cover different data shapes and load stra
 | `pokemon`                             | PokeAPI                   | nested reference catalog            | full replace (`refresh="drop_resources"`)                            |
 | `tickers`                             | Marketstack               | ticker reference metadata           | full replace                                                         |
 | `weather_forecast`                    | Open-Meteo                | rolling 7-day forecast              | **append** snapshots stamped with an `as_of` timestamp               |
+| `spotify_genre_charts`                | Spotify Web API           | top tracks per genre & market       | **append** snapshots stamped with an `as_of` timestamp               |
 | `weather_history`                     | Open-Meteo                | historical archive (immutable past) | **incremental** — resume by date + `merge` (idempotent)              |
 | `stocks`                              | Marketstack               | EOD prices + splits + dividends     | **incremental** multi-resource — cursor + `merge` + lookback         |
 | `shopify`                             | Shopify GraphQL           | orders, products & customers        | **incremental** — `updatedAt` cursor + `merge` + 7-day lookback      |
 | `demo_api`                            | demo-data-api (Cloud Run) | users, orders & products            | **incremental** — GCP→GCP via OIDC, `updated_since` cursor + `merge` |
 | `demo_api_flaky` / `demo_api_limited` | demo-data-api             | stress tests                        | append / replace behind retry + rate-limit handling, count-validated |
 
+
+The two append-snapshot pipelines exist because their sources are **forward-only**: Open-Meteo's
+forecast and Spotify's charts describe the present, with no queryable history, so each run is
+stamped with an `as_of` timestamp and history accumulates in the warehouse.
 
 **Incremental loading & late-arriving data.** The incremental pipelines (`weather_history`, `stocks`, `shopify`, `demo_api`) resume from a per-resource cursor (tracked in dlt resource state by the shared `incremental_rows` loop) and only fetch new data, using `write_disposition="merge"` so re-runs never duplicate. Each source's `LOOKBACK_DAYS` constant re-fetches that many days *before* the cursor each run so `merge` re-applies late-arriving or corrected source data — a lever for sources that revise recent values (stock prices get split/dividend-adjusted, so `stocks` uses 3; Shopify orders get edited for a while, so it uses 7). The merge/lookback/cursor semantics are pinned by end-to-end duckdb tests (`tests/unit/test_runner_e2e.py`).
 
@@ -103,17 +160,52 @@ The same registry-backed pipeline runner is exposed three ways, deliberately, to
 
 All three call the same `run_pipeline`, so behavior is identical; they differ only in how they're invoked and deployed. We keep them intentionally — the demo's point is to show one pipeline running across GCP's execution patterns. (A cost/behavior comparison lives in the benchmark notes: short/frequent favors the service, scheduled/batch favors the Cloud Run job, and Cloud Batch trades startup latency for cheap Spot compute on large/long work.)
 
+## 🧹 Teardown
+
+Everything an environment deploys can be removed in one command, so the demo doesn't have to sit
+running between sessions:
+
+```bash
+make destroy-plan DEPLOY_CONFIG=stage.deploy.env    # read-only preview
+make destroy DEPLOY_CONFIG=stage.deploy.env         # plan, then confirm by typing the env name
+```
+
+It removes the Cloud Tasks queue, Cloud Run service and job, Cloud Batch jobs, BigQuery datasets,
+GCS staging bucket, and the buildpack images for that environment. Every resource is probed first,
+so the plan lists only what actually exists and re-running is safe.
+
+Two deliberate constraints:
+
+- Dataset names come from the pipeline **registry**, never a `*_<env>` glob, because a glob would
+  also match datasets owned by other services in the same project. If the registry can't be read the
+  script aborts rather than guessing.
+- The runtime **service account is shared** across environments, so it isn't touched by default.
+  Pass `ARGS=--delete-service-account` on the last environment you tear down; it's skipped
+  automatically while another environment still has live resources using it. Its IAM bindings are
+  revoked before deletion so no `deleted:serviceAccount:` entries are left behind in policies.
+
+Out of scope, since none of it is created by this repo: the GCP project, the Secret Manager secrets,
+and the separate demo-data-api services.
+
 ## 📁 Project Structure
 
 ```
 dlt-gcp-demo/
 ├── deploy_configs/          # Per-environment deploy settings
 │   ├── stage.deploy.env
-│   └── prod.deploy.env
-├── scripts/                 # Deployment scripts
+│   ├── prod.deploy.env
+│   └── cloud_batch_job.template.json
+├── scripts/                 # Deploy / operate / teardown (invoked via make)
 │   ├── deploy_cloud_run.sh
 │   ├── deploy_cloud_run_job.sh
-│   └── execute_cloud_run_job.sh
+│   ├── execute_cloud_run_job.sh
+│   ├── submit_cloud_batch_job.sh
+│   ├── invoke_cloud_run.sh
+│   ├── create_cloud_tasks_queue.sh
+│   ├── create_staging_bucket.sh
+│   ├── destroy_gcp_resources.sh
+│   ├── benchmark/           # cost/latency comparison across the three targets
+│   └── shopify/             # test-data generators for the Shopify dev store
 ├── src/dlt_gcp_demo/
 │   ├── __init__.py
 │   ├── main_api.py          # FastAPI entrypoint
@@ -129,6 +221,7 @@ dlt-gcp-demo/
 │   │   ├── pokemon.py
 │   │   ├── weather.py       # weather_forecast + weather_history
 │   │   ├── shopify.py
+│   │   ├── spotify.py       # spotify_genre_charts
 │   │   ├── demo_api.py      # GCP→GCP ingestion + flaky/limited stress tests
 │   │   └── marketstack.py   # stocks + tickers
 │   ├── app/                 # reserved for application models/logic
@@ -141,6 +234,7 @@ dlt-gcp-demo/
 │           ├── local.env
 │           ├── stage.env
 │           └── prod.env
+├── docs/source_api_specs/   # vendored upstream API specs
 ├── tests/
 ├── Makefile
 ├── Procfile
@@ -160,7 +254,7 @@ Both have per-environment variants: `local`, `stage`, and `prod`.
 
 **⚠️By default none of the .env files are gitignored and will be included in the git history, do not store senstive credentials there.**
 
-`.env` files are useful for specifying service and deployment configuration. Having a set of files make it easy to see and change values across environments - like certain constants, deployment  forsettings, etc. Exactly the kinf of thing we want to be version-tracked and reviewable in PRs.
+`.env` files are useful for specifying service and deployment configuration. Having a set of files makes it easy to see and change values across environments - like certain constants, deployment settings, etc. Exactly the kind of thing we want to be version-tracked and reviewable in PRs.
 
 Any secrets needed should be managed via a secret manager (e.g., GCP Secret Manager) and fetched at runtime, rather than stored in static configuration files. Instead of specifying an API key or database password in a `.env` file, specify the secret's URI, ID, or resource path so it can be securely fetched at runtime. If secrets in a local file are needed, a gitignored file like `secrets.env` or `secrets.prod.env` could be added.
 
@@ -168,6 +262,10 @@ Any secrets needed should be managed via a secret manager (e.g., GCP Secret Mana
 
 - `utils/gcp_secrets.get_secret(secret_id)` reads a secret from **GCP Secret Manager** at runtime, using the same identity as BigQuery — impersonating `BIGQUERY_SERVICE_ACCOUNT` locally, ADC / Workload Identity when deployed (the service account needs `roles/secretmanager.secretAccessor`).
 - Config holds only the secret **id**, not the value — e.g. `MARKETSTACK_API_KEY_SECRET="marketstack-api-key"`. The `stocks` / `tickers` pipelines resolve the Marketstack API key this way inside the source, so the key never touches a file.
+- Shopify and Spotify go a step further: the stored secrets are OAuth **client id/secret** pairs, exchanged at runtime for short-lived access tokens (`utils/shopify_auth.py`, `utils/spotify_auth.py`) that are cached in-process and never persisted.
+
+Because of this, the `.env` files in this repo are safe to publish: they contain project ids, bucket
+names, service URLs, and secret *ids*, but no credentials.
 
 ---
 
