@@ -8,7 +8,7 @@ packages = ["src/dlt_gcp_demo"]
 [project]
 name = "dlt-gcp-demo"
 version = "0.1.0"
-description = "A demo project deploying Data Load Tool (DLT) on GCP ."
+description = "Demo of running dlt on GCP as a Cloud Run service, a Cloud Run job, and a Cloud Batch job, compared on cost and latency. Loading data from a set of public and private APIs into BigQuery with incremental merge, chunked backfills, and distributed run locking."
 readme = "README.md"
 authors = [
     { name = "Jason Lopez", email = "jasonlopez01@gmail.com" }
