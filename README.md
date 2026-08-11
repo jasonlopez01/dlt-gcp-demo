@@ -1,11 +1,26 @@
 # DLT GCP Demo
 
 Production-shaped [dlt](https://dlthub.com) pipelines on Google Cloud. One registry-backed pipeline
-runner ingests ten pipelines across six public and private REST APIs into BigQuery, and the same
-runner is deployed three ways (Cloud Run service, Cloud Run job, Cloud Batch) so the execution
-patterns can be compared on identical work.
+runner ingests ten pipelines into BigQuery, and the same runner is deployed three ways (Cloud Run
+service, Cloud Run job, Cloud Batch) so the execution patterns can be compared on identical work.
 
-It's a reference implementation rather than a tutorial: the interesting parts are the shared
+**What it ingests.** Six APIs, picked to span the auth models and data shapes a real warehouse has
+to deal with:
+
+| Platform | Data | Auth |
+| --- | --- | --- |
+| [Shopify](https://shopify.dev/docs/api/admin-graphql) Admin GraphQL | e-commerce orders, products, customers | OAuth client credentials, token exchanged at runtime |
+| [Spotify](https://developer.spotify.com/documentation/web-api) Web API | top tracks per genre and market | OAuth client credentials, token exchanged at runtime |
+| [Marketstack](https://marketstack.com) | EOD stock prices, splits, dividends, tickers | API key from Secret Manager |
+| [Open-Meteo](https://open-meteo.com) | 7-day forecasts + historical archive | public, no auth |
+| [PokeAPI](https://pokeapi.co) | deeply nested reference catalog | public, no auth |
+| demo-data-api | users, orders, products, plus failure/rate-limit endpoints | private Cloud Run service behind IAM, called with an OIDC token |
+
+Those span an unauthenticated public API, a key-based one, two OAuth token exchanges, and a private
+GCP-to-GCP call, which is the point: the auth and retry handling lives in shared layers rather than
+being rewritten per source.
+
+It's a reference implementation rather than a tutorial: the interesting parts are that shared
 orchestration layer and the operational concerns around it, not the individual sources.
 
 ## 🔍 What this demonstrates
