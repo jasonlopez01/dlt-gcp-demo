@@ -14,7 +14,16 @@ from dlt_gcp_demo.config.logging_config import configure_logging, get_logger
 configure_logging(APP_CONFIG.LOG_LEVEL, APP_CONFIG.APP_ENV, service=APP_CONFIG.APP_NAME)
 logger = get_logger(__name__)
 
-app = FastAPI(title="DLT GCP Demo", description="A demo project deploying Data Load Tool (DLT) on GCP .")
+# Shown on /docs and the index page. Kept in step with the repo description and pyproject's
+# `description`; defined once here so the two rendered surfaces can't drift apart.
+APP_TITLE = "DLT GCP Demo"
+APP_DESCRIPTION = (
+    "Demo of running dlt on GCP as a Cloud Run service, a Cloud Run job, and a Cloud Batch job, "
+    "compared on cost and latency. Loading data from a set of public and private APIs into "
+    "BigQuery with incremental merge, chunked backfills, and distributed run locking."
+)
+
+app = FastAPI(title=APP_TITLE, description=APP_DESCRIPTION)
 app.include_router(pipelines_router)
 
 logger.info("starting", log_level=APP_CONFIG.LOG_LEVEL)
@@ -51,13 +60,13 @@ async def logging_middleware(request: Request, call_next: Callable[[Request], Aw
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def index() -> str:
-    return """
+    return f"""
     <!DOCTYPE html>
     <html>
-        <head><title>DLT GCP Demo</title></head>
+        <head><title>{APP_TITLE}</title></head>
         <body>
-            <h1>DLT GCP Demo</h1>
-            <p>A demo project deploying Data Load Tool (DLT) on GCP .</p>
+            <h1>{APP_TITLE}</h1>
+            <p>{APP_DESCRIPTION}</p>
             <p><a href="/docs">API Docs</a></p>
         </body>
     </html>
