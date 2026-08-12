@@ -1,8 +1,8 @@
 # DLT GCP Demo
 
-Production-shaped [dlt](https://dlthub.com) pipelines on Google Cloud. One registry-backed pipeline
+Demo running [data load tool (dlt)](https://dlthub.com) pipelines on Google Cloud. One registry-backed pipeline
 runner ingests ten pipelines into BigQuery, and the same runner is deployed three ways (Cloud Run
-service, Cloud Run job, Cloud Batch) so the execution patterns can be compared on identical work.
+service, Cloud Run job, Cloud Batch) to compare execution patterns and evaulate cost and scalability.
 
 **What it ingests.** Six APIs, picked to span the auth models and data shapes a real warehouse has
 to deal with:
